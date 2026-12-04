@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod lighting;
 mod os;
 mod schedule;
 mod settings;
@@ -58,6 +59,8 @@ struct Effective {
     display: DisplayMode,
     brightness: Option<u8>,
     scarlett_led_timeout: Option<u32>,
+    /// PC case lights on (entries that don't say leave them on)
+    lights: bool,
 }
 impl Effective {
     fn new(config: &Config, seg: Option<&Segment>) -> Self {
@@ -69,6 +72,7 @@ impl Effective {
             display: seg.and_then(|s| s.display).unwrap_or(config.display),
             brightness: seg.and_then(|s| s.brightness),
             scarlett_led_timeout: seg.and_then(|s| s.scarlett_led_timeout),
+            lights: seg.and_then(|s| s.lights).unwrap_or(true),
         }
     }
 }
@@ -225,6 +229,7 @@ enum MenuEvent {
     EditConfig,
     ReloadConfig,
     ReapplyScarlett,
+    ReapplyLights,
     OpenSettings,
     Quit,
 }
@@ -325,6 +330,7 @@ const SCHEDULE_EXAMPLE: &str = r##"
 #   time_mode: "Off", "H24", "H12"      show_media: true/false
 #   screensaver: true/false             screensaver_secs: seconds
 #   brightness: 1-10                    scarlett_led_timeout: seconds
+#   lights: true/false (PC case lighting, see the [lighting] section)
 #
 # [[schedule]]
 # name = "Night"
@@ -333,6 +339,7 @@ const SCHEDULE_EXAMPLE: &str = r##"
 # display = "Blank"
 # brightness = 1
 # scarlett_led_timeout = 5
+# lights = false
 #
 # [[schedule]]
 # name = "Day"
@@ -431,6 +438,15 @@ fn main() {
         )
     };
     bind_menu_event(tm_scarlett, &menu_tx, MenuEvent::ReapplyScarlett);
+    let tm_lights = unsafe {
+        sdl::SDL_InsertTrayEntryAt(
+            sched_menu,
+            -1,
+            c"Re-apply PC lights".as_ptr(),
+            sdl::SDL_TRAYENTRY_BUTTON,
+        )
+    };
+    bind_menu_event(tm_lights, &menu_tx, MenuEvent::ReapplyLights);
     let weekend_mask = |config: &Config| schedule::parse_weekend(&config.weekend_days).unwrap_or(schedule::SAT_SUN);
     let tm_weekend_radio = RadioMenu::new(
         sched_menu,
@@ -648,6 +664,7 @@ fn main() {
     let mut applied_brightness: Option<u8> = None;
     let mut last_status = String::new();
     let mut scarlett = ScarlettSync::new();
+    let lighting = lighting::Lighting::new();
     let ticker = Ticker::new(config.ticker.clone());
     let ticker_fonts = ggoled_ticker::Fonts::default();
     let mut ticker_layer: Option<LayerId> = None;
@@ -857,6 +874,7 @@ fn main() {
                     }
                 }
                 MenuEvent::ReapplyScarlett => scarlett.forget(),
+                MenuEvent::ReapplyLights => lighting.reapply(),
                 MenuEvent::Quit => break 'main,
             }
         }
@@ -977,6 +995,16 @@ fn main() {
             if locked && !config.lock_scarlett {
                 eff.scarlett_led_timeout = None; // leave the Scarlett as it is
             }
+            // PC case lighting (keypresses for the GPU can't be sent while locked,
+            // so it needs the real lock state, not the delayed one above)
+            lighting.set(lighting::Target {
+                config: config.lighting.clone(),
+                on: eff.lights,
+                locked: match lock_state {
+                    Some(l) if lock_idx.is_some() => l,
+                    _ => os.is_locked().unwrap_or(false),
+                },
+            });
             if last_active != Some(active_idx) {
                 last_active = Some(active_idx);
                 last_media = None; // relayout with the new settings
@@ -1026,6 +1054,10 @@ fn main() {
             let status = match lock_state {
                 None => format!("{status} · can't detect locking"),
                 _ => status,
+            };
+            let status = match lighting.status() {
+                Some(l) => format!("{status} · {l}"),
+                None => status,
             };
             // Keep the Display menu showing what's actually on screen
             if shown_display != Some(eff.display) {

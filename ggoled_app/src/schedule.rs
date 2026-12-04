@@ -47,6 +47,9 @@ pub struct Segment {
     /// Scarlett front-panel LED sleep time in seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scarlett_led_timeout: Option<u32>,
+    /// PC case lights on (configured color) or off; see LightingConfig
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lights: Option<bool>,
 }
 
 /// A segment's parsed timing.

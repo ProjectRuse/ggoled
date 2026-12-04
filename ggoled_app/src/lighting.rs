@@ -1,0 +1,550 @@
+//! PC case lighting (Windows only): ASUS Aura devices through ASUS's own Aura
+//! SDK, and the GPU through Precision X1 profile hotkeys.
+//!
+//! The Aura SDK loads ASUS's device drivers into this process, which only works
+//! while Armoury Crate's "LightingService" isn't running (it holds the devices).
+//! So, when enabled, we keep that service disabled. Once we take control we
+//! never release it: with the service off, releasing makes everything fall back
+//! to its built-in rainbow. Needs admin rights.
+//!
+//! Everything runs on its own thread; the main loop just says what it wants.
+
+use crate::config::LightingConfig;
+
+/// What the lights should be doing.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Target {
+    pub config: LightingConfig,
+    /// Lights on (the configured color) or off.
+    pub on: bool,
+    /// The session is locked (simulated keypresses can't reach apps then).
+    pub locked: bool,
+}
+
+/// "#RRGGBB" -> (r, g, b)
+pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+pub fn format_color((r, g, b): (u8, u8, u8)) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Key names in a hotkey string like "ctrl+alt+shift+F11". Returns Windows
+/// virtual-key codes, modifiers first.
+pub fn parse_hotkey(s: &str) -> Result<Vec<u16>, String> {
+    let mut keys = vec![];
+    for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        let vk = match part.as_str() {
+            "ctrl" | "control" => 0x11,
+            "alt" => 0x12,
+            "shift" => 0x10,
+            "win" => 0x5B,
+            p if p.len() >= 2 && p.starts_with('f') && p[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => {
+                0x70 + p[1..].parse::<u16>().unwrap() - 1
+            }
+            p if p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                p.to_ascii_uppercase().as_bytes()[0] as u16
+            }
+            "" => return Err(format!("empty key in \"{s}\"")),
+            p => return Err(format!("unknown key \"{p}\" in \"{s}\"")),
+        };
+        keys.push(vk);
+    }
+    if keys.is_empty() {
+        return Err("empty hotkey".into());
+    }
+    Ok(keys)
+}
+
+#[cfg(target_os = "windows")]
+pub use imp::Lighting;
+
+#[cfg(not(target_os = "windows"))]
+pub struct Lighting;
+#[cfg(not(target_os = "windows"))]
+impl Lighting {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn set(&self, _target: Target) {}
+    pub fn reapply(&self) {}
+    pub fn status(&self) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    enum Msg {
+        Set(Target),
+        Reapply,
+    }
+
+    pub struct Lighting {
+        tx: mpsc::Sender<Msg>,
+        last: Mutex<Option<Target>>,
+        status: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Lighting {
+        pub fn new() -> Self {
+            let (tx, rx) = mpsc::channel();
+            let status = Arc::new(Mutex::new(None));
+            let st = status.clone();
+            thread::Builder::new()
+                .name("lighting".into())
+                .spawn(move || worker(rx, st))
+                .expect("spawn lighting thread");
+            Self {
+                tx,
+                last: Mutex::new(None),
+                status,
+            }
+        }
+        /// Call whenever (e.g. every second); only changes are passed on.
+        pub fn set(&self, target: Target) {
+            let mut last = self.last.lock().unwrap();
+            if last.as_ref() != Some(&target) {
+                *last = Some(target.clone());
+                _ = self.tx.send(Msg::Set(target));
+            }
+        }
+        /// Apply everything again, including the GPU hotkey (e.g. after waking).
+        pub fn reapply(&self) {
+            _ = self.tx.send(Msg::Reapply);
+        }
+        /// One-line status for the tray, if lighting is enabled.
+        pub fn status(&self) -> Option<String> {
+            self.status.lock().unwrap().clone()
+        }
+    }
+
+    /// How often to re-send the Aura colors anyway (cheap; also covers devices
+    /// that reset after sleep).
+    const REFRESH: Duration = Duration::from_secs(30);
+    /// How often to check that Armoury Crate hasn't re-enabled its service.
+    const SERVICE_CHECK: Duration = Duration::from_secs(60);
+
+    fn worker(rx: mpsc::Receiver<Msg>, status: Arc<Mutex<Option<String>>>) {
+        com::init();
+        let mut target: Option<Target> = None;
+        let mut aura: Option<aura::Aura> = None;
+        let mut aura_error: Option<String> = None;
+        // GPU state we last sent (None = unknown, send again)
+        let mut gpu_sent: Option<bool> = None;
+        let mut gpu_error: Option<String> = None;
+        let mut service_note: Option<String> = None;
+        let mut last_service_check: Option<Instant> = None;
+        let mut last_refresh = Instant::now();
+        let mut last_tick = Instant::now();
+
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(2));
+            let mut force = false;
+            match msg {
+                Ok(Msg::Set(t)) => target = Some(t),
+                Ok(Msg::Reapply) => {
+                    force = true;
+                    gpu_sent = None;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            // A long gap between ticks means the PC was asleep: redo everything.
+            if last_tick.elapsed() > Duration::from_secs(20) {
+                force = true;
+                gpu_sent = None;
+                aura = None; // drivers may need reinitializing after sleep
+            }
+            last_tick = Instant::now();
+
+            let Some(t) = target.clone() else { continue };
+            if !t.config.enabled {
+                *status.lock().unwrap() = None;
+                continue;
+            }
+
+            // Keep Armoury Crate's lighting service out of the way
+            if t.config.manage_lighting_service && last_service_check.is_none_or(|c| c.elapsed() >= SERVICE_CHECK) {
+                last_service_check = Some(Instant::now());
+                match service::ensure_disabled("LightingService") {
+                    Ok(service::Outcome::AlreadyOff) => {}
+                    Ok(service::Outcome::Stopped) => {
+                        service_note = Some("disabled LightingService (it was back on)".into());
+                        aura = None; // our session couldn't reach the devices: start over
+                    }
+                    Err(e) => service_note = Some(format!("LightingService: {e}")),
+                }
+            }
+
+            // Aura devices
+            let color = if t.on {
+                parse_color(&t.config.color).unwrap_or((0, 0, 0))
+            } else {
+                (0, 0, 0)
+            };
+            let changed = Some(&t) != aura.as_ref().map(|a| &a.applied_for).and_then(|x| x.as_ref());
+            if changed || force || last_refresh.elapsed() >= REFRESH {
+                last_refresh = Instant::now();
+                if aura.is_none() {
+                    match aura::Aura::open() {
+                        Ok(a) => {
+                            aura = Some(a);
+                            aura_error = None;
+                        }
+                        Err(e) => aura_error = Some(e),
+                    }
+                }
+                if let Some(a) = &mut aura {
+                    match a.set_all(color) {
+                        Ok(()) => a.applied_for = Some(t.clone()),
+                        Err(e) => {
+                            aura_error = Some(e);
+                            aura = None; // try a fresh session next time
+                        }
+                    }
+                }
+            }
+
+            // GPU (Precision X1 hotkeys). Keypresses don't reach apps while locked,
+            // so a change waits for unlock.
+            if t.config.gpu_hotkeys && gpu_sent != Some(t.on) && !t.locked {
+                let hotkey = if t.on {
+                    &t.config.gpu_on_hotkey
+                } else {
+                    &t.config.gpu_off_hotkey
+                };
+                match parse_hotkey(hotkey).and_then(|keys| input::press(&keys)) {
+                    Ok(()) => {
+                        gpu_sent = Some(t.on);
+                        gpu_error = None;
+                    }
+                    Err(e) => gpu_error = Some(e),
+                }
+            }
+
+            let mut text = format!("Lights: {}", if t.on { "on" } else { "off" });
+            if t.config.gpu_hotkeys && gpu_sent != Some(t.on) {
+                text += if t.locked {
+                    " · GPU waits for unlock"
+                } else {
+                    " · GPU pending"
+                };
+            }
+            for note in [&aura_error, &gpu_error, &service_note].into_iter().flatten() {
+                text += &format!(" · {note}");
+            }
+            *status.lock().unwrap() = Some(text);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimal late-bound COM (IDispatch), enough for the Aura SDK.
+    mod com {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::System::Ole::DISPID_PROPERTYPUT;
+        use windows::Win32::System::Variant::*;
+        use windows::core::*;
+
+        pub fn init() {
+            unsafe {
+                _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+        }
+
+        pub struct Disp(pub IDispatch);
+
+        impl Disp {
+            pub fn create(prog_id: &str) -> std::result::Result<Disp, String> {
+                unsafe {
+                    let clsid = CLSIDFromProgID(&HSTRING::from(prog_id))
+                        .map_err(|e| format!("Aura SDK not installed ({prog_id}: {e})"))?;
+                    let d: IDispatch = CoCreateInstance(&clsid, None, CLSCTX_ALL)
+                        .map_err(|e| format!("couldn't start the Aura SDK: {e}"))?;
+                    Ok(Disp(d))
+                }
+            }
+
+            fn id(&self, name: &str) -> Result<i32> {
+                let wide = HSTRING::from(name);
+                let names = [PCWSTR(wide.as_ptr())];
+                let mut id = 0i32;
+                unsafe {
+                    self.0.GetIDsOfNames(&GUID::zeroed(), names.as_ptr(), 1, 0, &mut id)?;
+                }
+                Ok(id)
+            }
+
+            fn invoke(&self, name: &str, flags: DISPATCH_FLAGS, args: &[VARIANT], put: bool) -> Result<VARIANT> {
+                let id = self.id(name)?;
+                // IDispatch wants arguments in reverse order
+                let mut rev: Vec<VARIANT> = args.iter().rev().cloned().collect();
+                let mut named = DISPID_PROPERTYPUT;
+                let params = DISPPARAMS {
+                    rgvarg: if rev.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        rev.as_mut_ptr()
+                    },
+                    rgdispidNamedArgs: if put { &mut named } else { std::ptr::null_mut() },
+                    cArgs: rev.len() as u32,
+                    cNamedArgs: put as u32,
+                };
+                let mut result = VARIANT::default();
+                unsafe {
+                    self.0
+                        .Invoke(id, &GUID::zeroed(), 0, flags, &params, Some(&mut result), None, None)?;
+                }
+                Ok(result)
+            }
+
+            /// Method call or property read.
+            pub fn call(&self, name: &str, args: &[VARIANT]) -> Result<VARIANT> {
+                self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args, false)
+            }
+            pub fn put(&self, name: &str, value: VARIANT) -> Result<()> {
+                self.invoke(name, DISPATCH_PROPERTYPUT, &[value], true).map(|_| ())
+            }
+            pub fn get_obj(&self, name: &str, args: &[VARIANT]) -> Result<Disp> {
+                let v = self.call(name, args)?;
+                Ok(Disp(IDispatch::try_from(&v)?))
+            }
+            pub fn get_i32(&self, name: &str) -> Result<i32> {
+                let v = self.call(name, &[])?;
+                i32::try_from(&v)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ASUS Aura SDK ("aura.sdk.1")
+    mod aura {
+        use super::Target;
+        use super::com::Disp;
+        use windows::Win32::System::Variant::VARIANT;
+
+        pub struct Aura {
+            sdk: Disp,
+            devices: Vec<Disp>,
+            /// What the colors were last set for (to notice changes)
+            pub applied_for: Option<Target>,
+        }
+
+        impl Aura {
+            pub fn open() -> Result<Aura, String> {
+                let sdk = Disp::create("aura.sdk.1")?;
+                sdk.call("SwitchMode", &[])
+                    .map_err(|e| format!("Aura SwitchMode: {e}"))?;
+                let coll = sdk
+                    .get_obj("Enumerate", &[VARIANT::from(0i32)])
+                    .map_err(|e| format!("Aura Enumerate: {e}"))?;
+                let n = coll.get_i32("Count").map_err(|e| format!("Aura device count: {e}"))?;
+                let mut devices = vec![];
+                for i in 0..n {
+                    devices.push(
+                        coll.get_obj("Item", &[VARIANT::from(i)])
+                            .map_err(|e| format!("Aura device {i}: {e}"))?,
+                    );
+                }
+                if devices.is_empty() {
+                    return Err("Aura SDK found no devices (not running as admin?)".into());
+                }
+                Ok(Aura {
+                    sdk,
+                    devices,
+                    applied_for: None,
+                })
+            }
+
+            pub fn set_all(&mut self, (r, g, b): (u8, u8, u8)) -> Result<(), String> {
+                // Aura colors are 0x00BBGGRR
+                let color = (r as u32) | (g as u32) << 8 | (b as u32) << 16;
+                let _ = &self.sdk; // keep the SDK (and our control) alive
+                for dev in &self.devices {
+                    let lights = dev.get_obj("Lights", &[]).map_err(|e| format!("Aura lights: {e}"))?;
+                    let n = lights.get_i32("Count").map_err(|e| format!("Aura light count: {e}"))?;
+                    for i in 0..n {
+                        let light = lights
+                            .get_obj("Item", &[VARIANT::from(i)])
+                            .map_err(|e| format!("Aura light {i}: {e}"))?;
+                        light
+                            .put("Color", VARIANT::from(color))
+                            .map_err(|e| format!("Aura set color: {e}"))?;
+                    }
+                    dev.call("Apply", &[]).map_err(|e| format!("Aura apply: {e}"))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Keep a Windows service stopped and disabled.
+    mod service {
+        use windows_sys::Win32::System::Services::*;
+
+        pub enum Outcome {
+            AlreadyOff,
+            Stopped,
+        }
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        pub fn ensure_disabled(name: &str) -> Result<Outcome, String> {
+            unsafe {
+                let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+                if scm.is_null() {
+                    return Err("can't open the service manager".into());
+                }
+                let svc = OpenServiceW(
+                    scm,
+                    wide(name).as_ptr(),
+                    SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP,
+                );
+                if svc.is_null() {
+                    CloseServiceHandle(scm);
+                    // Not installed: nothing to keep out of the way
+                    return Ok(Outcome::AlreadyOff);
+                }
+                let mut result = Ok(Outcome::AlreadyOff);
+
+                // Disabled?
+                let mut needed = 0u32;
+                QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed);
+                let mut buf = vec![0u8; needed.max(64) as usize];
+                let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+                let disabled = QueryServiceConfigW(svc, cfg, buf.len() as u32, &mut needed) != 0
+                    && (*cfg).dwStartType == SERVICE_DISABLED;
+                if !disabled {
+                    let ok = ChangeServiceConfigW(
+                        svc,
+                        SERVICE_NO_CHANGE,
+                        SERVICE_DISABLED,
+                        SERVICE_NO_CHANGE,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    );
+                    if ok == 0 {
+                        result = Err("couldn't disable it (not running as admin?)".to_string());
+                    } else {
+                        result = Ok(Outcome::Stopped);
+                    }
+                }
+
+                // Running?
+                let mut st: SERVICE_STATUS = std::mem::zeroed();
+                if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED {
+                    if ControlService(svc, SERVICE_CONTROL_STOP, &mut st) != 0 {
+                        // Give it a moment to let go of the devices
+                        for _ in 0..50 {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            if QueryServiceStatus(svc, &mut st) == 0 || st.dwCurrentState == SERVICE_STOPPED {
+                                break;
+                            }
+                        }
+                        if result.is_ok() {
+                            result = Ok(Outcome::Stopped);
+                        }
+                    } else if result.is_ok() {
+                        result = Err("couldn't stop it (not running as admin?)".to_string());
+                    }
+                }
+
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                result
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Simulated hotkey presses (hardware scan codes, like a real keyboard).
+    mod input {
+        use std::{mem::size_of, thread::sleep, time::Duration};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+        fn key(vk: u16, down: bool) -> INPUT {
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+            let mut flags = KEYEVENTF_SCANCODE;
+            if !down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        }
+
+        fn send(i: INPUT) -> Result<(), String> {
+            let n = unsafe { SendInput(1, &i, size_of::<INPUT>() as i32) };
+            sleep(Duration::from_millis(15));
+            if n == 1 {
+                Ok(())
+            } else {
+                Err("GPU hotkey couldn't be sent".into())
+            }
+        }
+
+        /// Press the keys in order, hold briefly, release in reverse.
+        pub fn press(keys: &[u16]) -> Result<(), String> {
+            let mut result = Ok(());
+            for &k in keys {
+                if let Err(e) = send(key(k, true)) {
+                    result = Err(e);
+                }
+            }
+            sleep(Duration::from_millis(80));
+            for &k in keys.iter().rev() {
+                _ = send(key(k, false)); // always release, even after an error
+            }
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#1E6FA8"), Some((0x1E, 0x6F, 0xA8)));
+        assert_eq!(parse_color("1E6FA8"), None);
+        assert_eq!(format_color((0x1E, 0x6F, 0xA8)), "#1E6FA8");
+    }
+
+    #[test]
+    fn hotkeys() {
+        assert_eq!(parse_hotkey("ctrl+alt+shift+F11"), Ok(vec![0x11, 0x12, 0x10, 0x7A]));
+        assert_eq!(parse_hotkey("Ctrl + F1"), Ok(vec![0x11, 0x70]));
+        assert_eq!(parse_hotkey("alt+k"), Ok(vec![0x12, b'K' as u16]));
+        assert!(parse_hotkey("ctrl+F25").is_err());
+        assert!(parse_hotkey("ctrl++F1").is_err());
+    }
+}

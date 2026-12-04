@@ -80,6 +80,7 @@ pub struct Config {
     /// e.g. "sat-sun", "fri-sun", or "fri,sat,sun".
     pub weekend_days: String,
     pub scarlett: ScarlettConfig,
+    pub lighting: LightingConfig,
     /// Name of a schedule entry to use while the PC is locked (empty = none).
     pub lock_entry: String,
     /// Whether that entry's Scarlett LED timeout applies too (changing it briefly
@@ -114,6 +115,34 @@ impl Default for ScarlettConfig {
     }
 }
 
+/// PC case lighting (Windows): ASUS Aura devices via ASUS's Aura SDK, the GPU via
+/// Precision X1 profile hotkeys. Schedule entries turn the lights on or off.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct LightingConfig {
+    pub enabled: bool,
+    /// Color when on, "#RRGGBB"
+    pub color: String,
+    /// Keep Armoury Crate's LightingService disabled (it blocks the Aura SDK).
+    pub manage_lighting_service: bool,
+    /// Switch the GPU's lights with Precision X1 profile hotkeys.
+    pub gpu_hotkeys: bool,
+    pub gpu_on_hotkey: String,
+    pub gpu_off_hotkey: String,
+}
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: "#1E6FA8".into(),
+            manage_lighting_service: true,
+            gpu_hotkeys: false,
+            gpu_on_hotkey: "ctrl+alt+shift+F11".into(),
+            gpu_off_hotkey: "ctrl+alt+shift+F12".into(),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -132,6 +161,7 @@ impl Default for Config {
             schedule_enabled: false,
             weekend_days: "sat-sun".into(),
             scarlett: ScarlettConfig::default(),
+            lighting: LightingConfig::default(),
             lock_entry: String::new(),
             lock_scarlett: true,
             schedule: vec![],
@@ -167,6 +197,16 @@ impl Config {
     pub fn validate(&self) -> Result<Vec<Timing>, String> {
         let weekend = schedule::parse_weekend(&self.weekend_days)?;
         let timings = schedule::parse(&self.schedule, weekend)?;
+        if crate::lighting::parse_color(&self.lighting.color).is_none() {
+            return Err(format!(
+                "lighting.color: \"{}\" isn't a color like \"#1E6FA8\"",
+                self.lighting.color
+            ));
+        }
+        crate::lighting::parse_hotkey(&self.lighting.gpu_on_hotkey)
+            .map_err(|e| format!("lighting.gpu_on_hotkey: {e}"))?;
+        crate::lighting::parse_hotkey(&self.lighting.gpu_off_hotkey)
+            .map_err(|e| format!("lighting.gpu_off_hotkey: {e}"))?;
         if !self.lock_entry.is_empty() && self.lock_entry_index().is_none() {
             return Err(format!(
                 "lock_entry: there's no schedule entry named \"{}\"",

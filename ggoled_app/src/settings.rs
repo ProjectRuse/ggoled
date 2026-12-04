@@ -32,6 +32,7 @@ enum Tab {
     Schedule,
     SystemInfo,
     Scarlett,
+    Lighting,
 }
 
 struct SettingsApp {
@@ -139,6 +140,7 @@ impl eframe::App for SettingsApp {
                     (Tab::Schedule, "Schedule"),
                     (Tab::SystemInfo, "System info"),
                     (Tab::Scarlett, "Scarlett"),
+                    (Tab::Lighting, "PC lights"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, RichText::new(name).size(15.0));
                 }
@@ -204,6 +206,7 @@ impl eframe::App for SettingsApp {
                         )
                     }
                     Tab::Scarlett => scarlett_tab(ui, &mut self.edit, &mut self.scarlett_command),
+                    Tab::Lighting => lighting_tab(ui, &mut self.edit),
                 });
         });
     }
@@ -853,6 +856,9 @@ fn schedule_tab(ui: &mut Ui, c: &mut Config) {
                         1800,
                         |ui, v| seconds(ui, v, 0..=86400),
                     );
+                    optional(ui, "PC lights", &mut seg.lights, false, |ui, v| {
+                        ui.checkbox(v, "On");
+                    });
                 });
         });
     }
@@ -1047,6 +1053,63 @@ fn scarlett_tab(ui: &mut Ui, c: &mut Config, command: &mut String) {
         c.scarlett.command = ScarlettConfig::default().command;
         *command = join_command(&c.scarlett.command);
     }
+}
+
+fn lighting_tab(ui: &mut Ui, c: &mut Config) {
+    let l = &mut c.lighting;
+    heading(ui, "PC case lighting");
+    hint(
+        ui,
+        "Lets schedule entries turn the PC's lights on or off: ASUS Aura devices (motherboard, \
+         ARGB headers, RAM) through ASUS's Aura SDK, and the GPU through Precision X1 profile hotkeys. \
+         Entries that don't set \"PC lights\" leave them on. Windows only; ggoled must run as administrator.",
+    );
+    ui.add_space(4.0);
+    ui.checkbox(&mut l.enabled, "Control PC lights");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Color when on");
+        let mut rgb = crate::lighting::parse_color(&l.color).unwrap_or((0x1E, 0x6F, 0xA8));
+        let mut arr = [rgb.0, rgb.1, rgb.2];
+        if ui.color_edit_button_srgb(&mut arr).changed() {
+            rgb = (arr[0], arr[1], arr[2]);
+            l.color = crate::lighting::format_color(rgb);
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut l.color)
+                .desired_width(80.0)
+                .font(egui::TextStyle::Monospace),
+        );
+    });
+    ui.add_space(4.0);
+    ui.checkbox(
+        &mut l.manage_lighting_service,
+        "Keep Armoury Crate's LightingService disabled",
+    );
+    hint(
+        ui,
+        "While that service runs it holds the Aura devices and ggoled's changes have no effect. \
+         With it disabled, Armoury Crate can't change the lights itself.",
+    );
+
+    heading(ui, "GPU (Precision X1)");
+    ui.checkbox(&mut l.gpu_hotkeys, "Switch Precision X1 profiles with hotkeys");
+    egui::Grid::new("gpu_keys")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Lights-on profile hotkey");
+            ui.add(egui::TextEdit::singleline(&mut l.gpu_on_hotkey).desired_width(180.0));
+            ui.end_row();
+            ui.label("Lights-off profile hotkey");
+            ui.add(egui::TextEdit::singleline(&mut l.gpu_off_hotkey).desired_width(180.0));
+            ui.end_row();
+        });
+    hint(
+        ui,
+        "Like ctrl+alt+shift+F11. Set the same hotkeys on the profiles in Precision X1. \
+         Keypresses can't be sent while the PC is locked, so a GPU change then waits until you unlock.",
+    );
 }
 
 /// Split a command line on spaces, keeping "quoted parts" together.
