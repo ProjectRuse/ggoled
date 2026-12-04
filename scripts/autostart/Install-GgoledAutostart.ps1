@@ -8,7 +8,7 @@
   Aura SDK and managing Armoury Crate's LightingService).
 
   Run from an elevated (Administrator) PowerShell:
-    .\Install-GgoledAutostart.ps1 -ExePath "C:\Tools\ggoled\ggoled_app.exe"
+    .\Install-GgoledAutostart.ps1 -ExePath "C:\Tools\ggoled\ggoled_app.exe"   (or just the folder)
 
   Re-run it if you move the exe. Start it now without logging off:
     schtasks /run /tn "ggoled"
@@ -21,8 +21,10 @@ param(
     [string]$TaskName = "ggoled"
 )
 
+# Accept the folder too
+if (Test-Path $ExePath -PathType Container) { $ExePath = Join-Path $ExePath "ggoled_app.exe" }
+if (-not (Test-Path $ExePath -PathType Leaf)) { throw "$ExePath not found (give the path to ggoled_app.exe, or its folder)." }
 $ExePath = (Resolve-Path $ExePath).Path
-if (-not (Test-Path $ExePath -PathType Leaf)) { throw "$ExePath not found." }
 
 $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory (Split-Path $ExePath)
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
