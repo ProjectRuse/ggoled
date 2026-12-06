@@ -1117,6 +1117,13 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config, preview: &mut bool) {
          Don't use Armoury Crate's \"Dark\" effect or the BIOS Stealth mode: the board then ignores all colors.",
     );
 
+    ui.checkbox(&mut l.off_in_sleep, "Turn the lights off while the PC sleeps");
+    hint(
+        ui,
+        "The RAM stays powered in sleep and keeps its color unless ggoled turns it off just before. \
+         Untick to leave the lights as they are (a lit RAM then shows the PC is asleep, not off).",
+    );
+
     heading(ui, "GPU (OpenRGB)");
     ui.checkbox(&mut l.openrgb, "Set the GPU through OpenRGB");
     color_row(ui, "GPU", &mut l.gpu_color);

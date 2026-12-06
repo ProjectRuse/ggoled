@@ -129,6 +129,9 @@ pub struct LightingConfig {
     pub openrgb: bool,
     /// Their color when on, "#RRGGBB"
     pub gpu_color: String,
+    /// Turn the lights off just before the PC sleeps (otherwise the RAM, which
+    /// stays powered, keeps its color while asleep)
+    pub off_in_sleep: bool,
 }
 impl Default for LightingConfig {
     fn default() -> Self {
@@ -138,6 +141,7 @@ impl Default for LightingConfig {
             manage_lighting_service: true,
             openrgb: false,
             gpu_color: "#0A6E14".into(),
+            off_in_sleep: true,
         }
     }
 }

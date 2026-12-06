@@ -36,13 +36,14 @@ impl Target {
             b(c.openrgb),
             &c.color,
             &c.gpu_color,
+            b(c.off_in_sleep),
         ]
         .join("\t")
     }
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn decode(line: &str) -> Option<Target> {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 7 || f[0] != "set" {
+        if f.len() != 8 || f[0] != "set" {
             return None;
         }
         let b = |s: &str| s == "1";
@@ -54,6 +55,7 @@ impl Target {
                 openrgb: b(f[4]),
                 color: f[5].into(),
                 gpu_color: f[6].into(),
+                off_in_sleep: b(f[7]),
             },
         })
     }
@@ -131,6 +133,8 @@ mod imp {
     enum Msg {
         Set(Target),
         Reapply,
+        /// The PC is about to sleep; reply when done
+        Suspend(mpsc::SyncSender<()>),
     }
 
     /// The tray's side: starts the helper process when lighting is enabled and
@@ -262,6 +266,7 @@ mod imp {
     /// from stdin, writes status lines to stdout, exits when stdin closes.
     pub fn run_helper() {
         let (tx, rx) = mpsc::channel();
+        let tx_for_power = tx.clone();
         thread::spawn(move || {
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
@@ -278,6 +283,7 @@ mod imp {
             }
             // stdin closed: the tray is gone (tx drops, worker returns)
         });
+        power::register(tx_for_power);
         log::write("helper started");
         let mut last_status: Option<String> = None;
         worker(rx, |text| {
@@ -327,6 +333,22 @@ mod imp {
                     gpu_sent = None;
                     gpu.disconnect();
                     aura = None; // fresh SDK session
+                }
+                Ok(Msg::Suspend(done)) => {
+                    if let Some(t) = &target
+                        && t.config.enabled
+                        && t.config.off_in_sleep
+                        && let Some(a) = &mut aura
+                    {
+                        // Lights off before sleeping (twice, in case one is missed)
+                        for _ in 0..2 {
+                            _ = a.set_all((0, 0, 0));
+                        }
+                        a.applied_for = None; // redo after waking
+                        log::write("PC going to sleep: lights off");
+                    }
+                    _ = done.send(());
+                    continue;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -891,6 +913,51 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
+    // Sleep notification: Windows calls us just before it suspends.
+    mod power {
+        use super::Msg;
+        use std::sync::{Mutex, OnceLock, mpsc};
+        use std::time::Duration;
+        use windows_sys::Win32::System::Power::*;
+
+        static TX: OnceLock<Mutex<mpsc::Sender<Msg>>> = OnceLock::new();
+        const PBT_APMSUSPEND: u32 = 4;
+        const DEVICE_NOTIFY_CALLBACK: u32 = 2;
+
+        unsafe extern "system" fn callback(
+            _ctx: *const core::ffi::c_void,
+            kind: u32,
+            _setting: *const core::ffi::c_void,
+        ) -> u32 {
+            if kind == PBT_APMSUSPEND
+                && let Some(tx) = TX.get()
+            {
+                let (done_tx, done_rx) = mpsc::sync_channel(1);
+                if tx.lock().unwrap().send(Msg::Suspend(done_tx)).is_ok() {
+                    // Windows allows a couple of seconds here
+                    _ = done_rx.recv_timeout(Duration::from_millis(1800));
+                }
+            }
+            0
+        }
+
+        pub fn register(tx: mpsc::Sender<Msg>) {
+            if TX.set(Mutex::new(tx)).is_err() {
+                return;
+            }
+            // Kept for the helper's lifetime (never unregistered)
+            let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(callback),
+                Context: std::ptr::null_mut(),
+            }));
+            let mut handle = std::ptr::null_mut();
+            unsafe {
+                PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, params as *mut _ as _, &mut handle);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // OpenRGB SDK client (for the GPU). Only graphics cards are touched, but
     // OpenRGB should still have every other detector off (RAM safety).
     mod gpu {
@@ -985,6 +1052,7 @@ mod tests {
                 manage_lighting_service: true,
                 openrgb: true,
                 gpu_color: "#0A6E14".into(),
+                off_in_sleep: true,
             },
             on: false,
         };
