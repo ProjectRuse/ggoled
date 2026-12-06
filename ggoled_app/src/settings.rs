@@ -52,6 +52,17 @@ struct SettingsApp {
     sysinfo: ggoled_sysinfo::SysInfo,
     new_game: String,
     new_ignore: String,
+    /// Showing the PC lights colors on the hardware
+    preview: bool,
+    last_preview: Option<(Instant, String, String)>,
+}
+
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        if self.preview {
+            crate::lighting::clear_preview();
+        }
+    }
 }
 
 fn file_mtime() -> Option<SystemTime> {
@@ -82,6 +93,8 @@ impl SettingsApp {
             },
             new_game: String::new(),
             new_ignore: String::new(),
+            preview: false,
+            last_preview: None,
         }
     }
 
@@ -206,9 +219,24 @@ impl eframe::App for SettingsApp {
                         )
                     }
                     Tab::Scarlett => scarlett_tab(ui, &mut self.edit, &mut self.scarlett_command),
-                    Tab::Lighting => lighting_tab(ui, &mut self.edit),
+                    Tab::Lighting => lighting_tab(ui, &mut self.edit, &mut self.preview),
                 });
         });
+
+        // Keep the hardware preview going: rewrite on change, and every second
+        if self.preview {
+            let (c, g) = (&self.edit.lighting.color, &self.edit.lighting.gpu_color);
+            let fresh = self
+                .last_preview
+                .as_ref()
+                .is_some_and(|(t, pc, pg)| t.elapsed() < Duration::from_secs(1) && pc == c && pg == g);
+            if !fresh && crate::lighting::parse_color(c).is_some() && crate::lighting::parse_color(g).is_some() {
+                crate::lighting::write_preview(c, g);
+                self.last_preview = Some((Instant::now(), c.clone(), g.clone()));
+            }
+        } else if self.last_preview.take().is_some() {
+            crate::lighting::clear_preview();
+        }
     }
 }
 
@@ -1058,7 +1086,7 @@ fn scarlett_tab(ui: &mut Ui, c: &mut Config, command: &mut String) {
     }
 }
 
-fn lighting_tab(ui: &mut Ui, c: &mut Config) {
+fn lighting_tab(ui: &mut Ui, c: &mut Config, preview: &mut bool) {
     let l = &mut c.lighting;
     heading(ui, "PC case lighting");
     hint(
@@ -1071,6 +1099,13 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config) {
     ui.checkbox(&mut l.enabled, "Control PC lights");
     ui.add_space(4.0);
     color_row(ui, "Fans, board and RAM", &mut l.color);
+    ui.add_space(6.0);
+    ui.checkbox(preview, "Preview these colors on the PC");
+    hint(
+        ui,
+        "While ticked (and this window is open), the PC shows the colors on this tab live, \
+         whatever the schedule says. Untick or close the window to go back. ggoled must be running.",
+    );
     ui.add_space(4.0);
     ui.checkbox(
         &mut l.manage_lighting_service,

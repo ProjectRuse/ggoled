@@ -59,6 +59,30 @@ impl Target {
     }
 }
 
+/// Live color preview from the settings window: it rewrites this file every
+/// second while "Preview on the PC" is on; the tray treats it as current while
+/// it's fresh, so closing settings (or a crash) ends the preview by itself.
+fn preview_path() -> std::path::PathBuf {
+    crate::config::Config::path().with_file_name("lights_preview.txt")
+}
+pub fn write_preview(color: &str, gpu_color: &str) {
+    _ = std::fs::write(preview_path(), format!("{color}\t{gpu_color}\n"));
+}
+pub fn clear_preview() {
+    _ = std::fs::remove_file(preview_path());
+}
+/// (color, gpu_color) if a preview is running
+pub fn read_preview() -> Option<(String, String)> {
+    let path = preview_path();
+    let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
+    if age > std::time::Duration::from_secs(4) {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let (c, g) = text.trim().split_once('\t')?;
+    (parse_color(c).is_some() && parse_color(g).is_some()).then(|| (c.to_string(), g.to_string()))
+}
+
 /// "#RRGGBB" -> (r, g, b)
 pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
     let hex = s.trim().strip_prefix('#')?;

@@ -1037,10 +1037,23 @@ fn main() {
                 None => None,
             }
             .unwrap_or(true);
-            lighting.set(lighting::Target {
-                config: config.lighting.clone(),
-                on: lights_on,
-            });
+            // A color preview from the settings window wins while it runs
+            let target = match lighting::read_preview() {
+                Some((color, gpu_color)) => lighting::Target {
+                    config: config::LightingConfig {
+                        enabled: true,
+                        color,
+                        gpu_color,
+                        ..config.lighting.clone()
+                    },
+                    on: true,
+                },
+                None => lighting::Target {
+                    config: config.lighting.clone(),
+                    on: lights_on,
+                },
+            };
+            lighting.set(target);
             if last_active != Some(active_idx) {
                 last_active = Some(active_idx);
                 last_media = None; // relayout with the new settings
