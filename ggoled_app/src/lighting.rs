@@ -340,10 +340,16 @@ mod imp {
                         && t.config.off_in_sleep
                         && let Some(a) = &mut aura
                     {
-                        // Lights off before sleeping (twice, in case one is missed)
-                        for _ in 0..2 {
-                            _ = a.set_all((0, 0, 0));
+                        // Lights off before sleeping. The RAM matters most (it stays powered;
+                        // the BIOS handles the board), and a single update can be missed:
+                        // RAM first, several times, then everything else once.
+                        for i in 0..4 {
+                            if i > 0 {
+                                thread::sleep(Duration::from_millis(150));
+                            }
+                            _ = a.set_where((0, 0, 0), true);
                         }
+                        _ = a.set_where((0, 0, 0), false);
                         a.applied_for = None; // redo after waking
                         log::write("PC going to sleep: lights off");
                     }
@@ -452,7 +458,8 @@ mod imp {
             // cycle. So it's set to Manual and started here, once Aura is connected.
             if t.config.openrgb && !openrgb_started && aura.is_some() {
                 openrgb_started = true;
-                match service::start_openrgb() {
+                let ram_found = aura.as_ref().is_some_and(|a| a.has_dram());
+                match service::start_openrgb(ram_found) {
                     Ok(notes) => {
                         for n in notes {
                             log::write(&n);
@@ -682,11 +689,26 @@ mod imp {
                 names.join(", ")
             }
 
-            pub fn set_all(&mut self, (r, g, b): (u8, u8, u8)) -> Result<(), String> {
+            /// Set only the RAM (`dram`) or only the other devices.
+            pub fn set_where(&mut self, rgb: (u8, u8, u8), dram: bool) -> Result<(), String> {
+                let keep: Vec<bool> = self
+                    .devices
+                    .iter()
+                    .map(|d| d.get_i32("Type").is_ok_and(|t| (t as u32) & 0xFFFF_0000 == 0x0007_0000) == dram)
+                    .collect();
+                self.set_filtered(rgb, &keep)
+            }
+
+            pub fn set_all(&mut self, rgb: (u8, u8, u8)) -> Result<(), String> {
+                let keep = vec![true; self.devices.len()];
+                self.set_filtered(rgb, &keep)
+            }
+
+            fn set_filtered(&mut self, (r, g, b): (u8, u8, u8), keep: &[bool]) -> Result<(), String> {
                 // Aura colors are 0x00BBGGRR
                 let color = (r as u32) | (g as u32) << 8 | (b as u32) << 16;
                 let _ = &self.sdk; // keep the SDK (and our control) alive
-                for dev in &self.devices {
+                for (dev, _) in self.devices.iter().zip(keep).filter(|(_, k)| **k) {
                     let lights = dev.get_obj("Lights", &[]).map_err(|e| format!("Aura lights: {e}"))?;
                     let n = lights.get_i32("Count").map_err(|e| format!("Aura light count: {e}"))?;
                     for i in 0..n {
@@ -722,7 +744,7 @@ mod imp {
 
         /// Find OpenRGB's service (its name varies by install), switch it to Manual
         /// start if it's Automatic, and start it if it isn't running. Returns log notes.
-        pub fn start_openrgb() -> Result<Vec<String>, String> {
+        pub fn start_openrgb(ram_found: bool) -> Result<Vec<String>, String> {
             let mut notes = vec![];
             unsafe {
                 let scm = OpenSCManagerW(
@@ -824,9 +846,11 @@ mod imp {
                     }
                 }
                 if running {
-                    notes.push(format!(
-                        "OpenRGB service {name} was already running (RAM may be hidden until a power cycle)"
-                    ));
+                    if !ram_found {
+                        notes.push(format!(
+                            "OpenRGB service {name} was already running: it hides the RAM until the PC is fully powered off and on"
+                        ));
+                    }
                 } else if StartServiceW(svc, 0, std::ptr::null()) != 0 {
                     notes.push(format!("Started OpenRGB service {name}"));
                     // Give its SDK server a moment
