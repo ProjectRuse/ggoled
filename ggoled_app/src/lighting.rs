@@ -135,6 +135,8 @@ mod imp {
         Reapply,
         /// The PC is about to sleep; reply when done
         Suspend(mpsc::SyncSender<()>),
+        /// The PC woke up
+        Resume,
     }
 
     /// The tray's side: starts the helper process when lighting is enabled and
@@ -319,6 +321,8 @@ mod imp {
         let mut last_service_check: Option<Instant> = None;
         let mut last_refresh = Instant::now();
         let mut last_tick = Instant::now();
+        // Sleep notice received, waiting for the wake-up
+        let mut suspended_at: Option<Instant> = None;
         // OpenRGB's service started (after Aura found the devices)
         let mut openrgb_started = false;
         let started = Instant::now();
@@ -353,20 +357,39 @@ mod imp {
                         a.applied_for = None; // redo after waking
                         log::write("PC going to sleep: lights off");
                     }
+                    // Apply nothing more until the PC wakes (or the sleep didn't happen)
+                    suspended_at = Some(Instant::now());
                     _ = done.send(());
                     continue;
+                }
+                Ok(Msg::Resume) => {
+                    if suspended_at.take().is_some() {
+                        log::write("PC woke up");
+                    }
+                    force = true;
+                    gpu_sent = None;
+                    gpu.disconnect();
+                    aura = None;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             // A long gap between ticks means the PC was asleep: redo everything.
             if last_tick.elapsed() > Duration::from_secs(20) {
+                suspended_at = None;
                 force = true;
                 gpu_sent = None;
                 gpu.disconnect();
                 aura = None; // drivers may need reinitializing after sleep
             }
             last_tick = Instant::now();
+            if let Some(at) = suspended_at {
+                // Still awake a minute after the notice: the sleep was cancelled
+                if at.elapsed() < Duration::from_secs(60) {
+                    continue;
+                }
+                suspended_at = None;
+            }
 
             let Some(t) = target.clone() else { continue };
             if !t.config.enabled {
@@ -946,6 +969,8 @@ mod imp {
 
         static TX: OnceLock<Mutex<mpsc::Sender<Msg>>> = OnceLock::new();
         const PBT_APMSUSPEND: u32 = 4;
+        const PBT_APMRESUMESUSPEND: u32 = 7;
+        const PBT_APMRESUMEAUTOMATIC: u32 = 18;
         const DEVICE_NOTIFY_CALLBACK: u32 = 2;
 
         unsafe extern "system" fn callback(
@@ -953,6 +978,11 @@ mod imp {
             kind: u32,
             _setting: *const core::ffi::c_void,
         ) -> u32 {
+            if (kind == PBT_APMRESUMEAUTOMATIC || kind == PBT_APMRESUMESUSPEND)
+                && let Some(tx) = TX.get()
+            {
+                _ = tx.lock().unwrap().send(Msg::Resume);
+            }
             if kind == PBT_APMSUSPEND
                 && let Some(tx) = TX.get()
             {
