@@ -144,7 +144,7 @@ mod imp {
         // GPU state we last sent (None = unknown, send again)
         let mut gpu_sent: Option<bool> = None;
         let mut gpu_error: Option<String> = None;
-        let mut service_note: Option<String> = None;
+        let mut service_note: Option<(String, Instant)> = None;
         let mut last_service_check: Option<Instant> = None;
         let mut last_refresh = Instant::now();
         let mut last_tick = Instant::now();
@@ -157,6 +157,7 @@ mod imp {
                 Ok(Msg::Reapply) => {
                     force = true;
                     gpu_sent = None;
+                    aura = None; // fresh SDK session
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -181,10 +182,16 @@ mod imp {
                 match service::ensure_disabled("LightingService") {
                     Ok(service::Outcome::AlreadyOff) => {}
                     Ok(service::Outcome::Stopped) => {
-                        service_note = Some("disabled LightingService (it was back on)".into());
+                        log::write("LightingService was enabled/running: disabled and stopped it");
+                        service_note = Some(("disabled LightingService (it was back on)".into(), Instant::now()));
                         aura = None; // our session couldn't reach the devices: start over
+                        // Its device drivers take a moment to let go of the hardware
+                        thread::sleep(Duration::from_secs(5));
                     }
-                    Err(e) => service_note = Some(format!("LightingService: {e}")),
+                    Err(e) => {
+                        log::write(&format!("LightingService: {e}"));
+                        service_note = Some((format!("LightingService: {e}"), Instant::now()));
+                    }
                 }
             }
 
@@ -200,16 +207,26 @@ mod imp {
                 if aura.is_none() {
                     match aura::Aura::open() {
                         Ok(a) => {
+                            log::write(&format!("Aura SDK opened: {}", a.describe()));
                             aura = Some(a);
                             aura_error = None;
                         }
-                        Err(e) => aura_error = Some(e),
+                        Err(e) => {
+                            log::write(&format!("Aura SDK open failed: {e}"));
+                            aura_error = Some(e);
+                        }
                     }
                 }
                 if let Some(a) = &mut aura {
                     match a.set_all(color) {
-                        Ok(()) => a.applied_for = Some(t.clone()),
+                        Ok(()) => {
+                            if a.applied_for.as_ref().map(|p| p.on) != Some(t.on) {
+                                log::write(&format!("Aura: lights {}", if t.on { "on" } else { "off" }));
+                            }
+                            a.applied_for = Some(t.clone());
+                        }
                         Err(e) => {
+                            log::write(&format!("Aura error (will reopen): {e}"));
                             aura_error = Some(e);
                             aura = None; // try a fresh session next time
                         }
@@ -227,13 +244,23 @@ mod imp {
                 };
                 match parse_hotkey(hotkey).and_then(|keys| input::press(&keys)) {
                     Ok(()) => {
+                        log::write(&format!("GPU hotkey sent: {hotkey}"));
                         gpu_sent = Some(t.on);
                         gpu_error = None;
                     }
-                    Err(e) => gpu_error = Some(e),
+                    Err(e) => {
+                        log::write(&format!("GPU hotkey failed: {e}"));
+                        gpu_error = Some(e);
+                    }
                 }
             }
 
+            if service_note
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(600))
+            {
+                service_note = None;
+            }
             let mut text = format!("Lights: {}", if t.on { "on" } else { "off" });
             if t.config.gpu_hotkeys && gpu_sent != Some(t.on) {
                 text += if t.locked {
@@ -242,10 +269,28 @@ mod imp {
                     " · GPU pending"
                 };
             }
-            for note in [&aura_error, &gpu_error, &service_note].into_iter().flatten() {
+            let service_text = service_note.as_ref().map(|(n, _)| n.clone());
+            for note in [&aura_error, &gpu_error, &service_text].into_iter().flatten() {
                 text += &format!(" · {note}");
             }
             *status.lock().unwrap() = Some(text);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // %APPDATA%\ggoled_lighting.log (kept small)
+    mod log {
+        use std::io::Write;
+        pub fn write(line: &str) {
+            let Ok(dir) = std::env::var("APPDATA") else { return };
+            let path = std::path::Path::new(&dir).join("ggoled_lighting.log");
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+                _ = std::fs::rename(&path, path.with_extension("log.old"));
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                _ = writeln!(f, "{now}  {line}");
+            }
         }
     }
 
@@ -320,6 +365,17 @@ mod imp {
                 let v = self.call(name, args)?;
                 Ok(Disp(IDispatch::try_from(&v)?))
             }
+            pub fn get_string(&self, name: &str) -> Option<String> {
+                let v = self.call(name, &[]).ok()?;
+                unsafe {
+                    let inner = &v.Anonymous.Anonymous;
+                    if inner.vt == VT_BSTR {
+                        Some(inner.Anonymous.bstrVal.to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
             pub fn get_i32(&self, name: &str) -> Result<i32> {
                 let v = self.call(name, &[])?;
                 i32::try_from(&v)
@@ -367,6 +423,20 @@ mod imp {
                 })
             }
 
+            /// "name (n LEDs), ..." for the log
+            pub fn describe(&self) -> String {
+                let names: Vec<String> = self
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        let name = d.get_string("Name").unwrap_or_else(|| "?".into());
+                        let leds = d.get_obj("Lights", &[]).and_then(|l| l.get_i32("Count")).unwrap_or(-1);
+                        format!("{name} ({leds} LEDs)")
+                    })
+                    .collect();
+                names.join(", ")
+            }
+
             pub fn set_all(&mut self, (r, g, b): (u8, u8, u8)) -> Result<(), String> {
                 // Aura colors are 0x00BBGGRR
                 let color = (r as u32) | (g as u32) << 8 | (b as u32) << 16;
@@ -383,6 +453,7 @@ mod imp {
                             .map_err(|e| format!("Aura set color: {e}"))?;
                     }
                     dev.call("Apply", &[]).map_err(|e| format!("Aura apply: {e}"))?;
+                    // (errors above name the step; the log lists devices in order)
                 }
                 Ok(())
             }
