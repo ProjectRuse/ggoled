@@ -368,6 +368,26 @@ fn main() {
         settings::run();
         return;
     }
+    // `ggoled_app --lighting-helper`: PC lighting worker (the tray starts it)
+    if std::env::args().any(|a| a == "--lighting-helper") {
+        lighting::run_helper();
+        return;
+    }
+
+    // Only one tray at a time (two would fight over the device and the lights)
+    #[cfg(target_os = "windows")]
+    let _instance = {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\ggoled_tray".encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        if handle.is_null() || err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED {
+            show_warning("ggoled is already running (look for its tray icon).");
+            return;
+        }
+        handle // held until exit
+    };
 
     // Initial loading
     let (mut config, mut timings, mut config_save_blocked) = match Config::load() {

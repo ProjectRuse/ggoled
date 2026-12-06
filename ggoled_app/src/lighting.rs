@@ -7,7 +7,10 @@
 //! never release it: with the service off, releasing makes everything fall back
 //! to its built-in rainbow. Needs admin rights.
 //!
-//! Everything runs on its own thread; the main loop just says what it wants.
+//! The hardware work runs in a separate helper process (`ggoled_app
+//! --lighting-helper`), so ASUS's drivers and COM can never stall the tray.
+//! The tray sends it what it wants over stdin and reads status from stdout;
+//! the helper exits when the tray does.
 
 use crate::config::LightingConfig;
 
@@ -19,6 +22,46 @@ pub struct Target {
     pub on: bool,
     /// The session is locked (simulated keypresses can't reach apps then).
     pub locked: bool,
+}
+
+impl Target {
+    /// One line, tab-separated (for the helper's stdin)
+    fn encode(&self) -> String {
+        let c = &self.config;
+        let b = |v: bool| if v { "1" } else { "0" };
+        [
+            "set",
+            b(self.on),
+            b(self.locked),
+            b(c.enabled),
+            b(c.manage_lighting_service),
+            b(c.gpu_hotkeys),
+            &c.color,
+            &c.gpu_on_hotkey,
+            &c.gpu_off_hotkey,
+        ]
+        .join("\t")
+    }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn decode(line: &str) -> Option<Target> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 9 || f[0] != "set" {
+            return None;
+        }
+        let b = |s: &str| s == "1";
+        Some(Target {
+            on: b(f[1]),
+            locked: b(f[2]),
+            config: LightingConfig {
+                enabled: b(f[3]),
+                manage_lighting_service: b(f[4]),
+                gpu_hotkeys: b(f[5]),
+                color: f[6].into(),
+                gpu_on_hotkey: f[7].into(),
+                gpu_off_hotkey: f[8].into(),
+            },
+        })
+    }
 }
 
 /// "#RRGGBB" -> (r, g, b)
@@ -63,7 +106,10 @@ pub fn parse_hotkey(s: &str) -> Result<Vec<u16>, String> {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::Lighting;
+pub use imp::{Lighting, run_helper};
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_helper() {}
 
 #[cfg(not(target_os = "windows"))]
 pub struct Lighting;
@@ -86,48 +132,171 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+
     enum Msg {
         Set(Target),
         Reapply,
     }
 
+    /// The tray's side: starts the helper process when lighting is enabled and
+    /// passes it what the schedule wants.
     pub struct Lighting {
-        tx: mpsc::Sender<Msg>,
-        last: Mutex<Option<Target>>,
+        inner: Mutex<Client>,
         status: Arc<Mutex<Option<String>>>,
+    }
+
+    struct Client {
+        child: Option<(Child, ChildStdin)>,
+        last: Option<Target>,
+        last_spawn: Option<Instant>,
+    }
+
+    impl Drop for Client {
+        fn drop(&mut self) {
+            if let Some((mut child, stdin)) = self.child.take() {
+                drop(stdin); // the helper exits when its input closes
+                for _ in 0..20 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                _ = child.kill();
+            }
+        }
     }
 
     impl Lighting {
         pub fn new() -> Self {
-            let (tx, rx) = mpsc::channel();
-            let status = Arc::new(Mutex::new(None));
-            let st = status.clone();
-            thread::Builder::new()
-                .name("lighting".into())
-                .spawn(move || worker(rx, st))
-                .expect("spawn lighting thread");
             Self {
-                tx,
-                last: Mutex::new(None),
-                status,
+                inner: Mutex::new(Client {
+                    child: None,
+                    last: None,
+                    last_spawn: None,
+                }),
+                status: Arc::new(Mutex::new(None)),
             }
         }
+
+        fn send(&self, c: &mut Client, line: &str) {
+            // (Re)start the helper if needed, at most every 10 s
+            let alive = c
+                .child
+                .as_mut()
+                .is_some_and(|(ch, _)| matches!(ch.try_wait(), Ok(None)));
+            if !alive {
+                c.child = None;
+                if c.last_spawn.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                    return;
+                }
+                c.last_spawn = Some(Instant::now());
+                match self.spawn() {
+                    Ok(pair) => c.child = Some(pair),
+                    Err(e) => {
+                        *self.status.lock().unwrap() = Some(format!("Lights: couldn't start helper: {e}"));
+                        return;
+                    }
+                }
+                // A fresh helper needs the current target first
+                if let (Some(t), Some((_, stdin))) = (&c.last, &mut c.child) {
+                    if !line.starts_with("set") {
+                        _ = writeln!(stdin, "{}", t.encode());
+                    }
+                }
+            }
+            if let Some((_, stdin)) = &mut c.child {
+                if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
+                    c.child = None; // restarted on the next change
+                }
+            }
+        }
+
+        fn spawn(&self) -> std::io::Result<(Child, ChildStdin)> {
+            let exe = std::env::current_exe()?;
+            let mut child = Command::new(exe)
+                .arg("--lighting-helper")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn()?;
+            let stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let status = self.status.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    *status.lock().unwrap() = if line.is_empty() { None } else { Some(line) };
+                }
+            });
+            Ok((child, stdin))
+        }
+
         /// Call whenever (e.g. every second); only changes are passed on.
         pub fn set(&self, target: Target) {
-            let mut last = self.last.lock().unwrap();
-            if last.as_ref() != Some(&target) {
-                *last = Some(target.clone());
-                _ = self.tx.send(Msg::Set(target));
+            let mut c = self.inner.lock().unwrap();
+            let running = c.child.is_some();
+            if c.last.as_ref() == Some(&target) && (running || !target.config.enabled) {
+                return;
             }
+            if !target.config.enabled && !running {
+                // Nothing to do, and no helper needed
+                c.last = Some(target);
+                *self.status.lock().unwrap() = None;
+                return;
+            }
+            c.last = Some(target.clone());
+            self.send(&mut c, &target.encode());
         }
+
         /// Apply everything again, including the GPU hotkey (e.g. after waking).
         pub fn reapply(&self) {
-            _ = self.tx.send(Msg::Reapply);
+            let mut c = self.inner.lock().unwrap();
+            if c.last.as_ref().is_some_and(|t| t.config.enabled) {
+                self.send(&mut c, "reapply");
+            }
         }
+
         /// One-line status for the tray, if lighting is enabled.
         pub fn status(&self) -> Option<String> {
             self.status.lock().unwrap().clone()
         }
+    }
+
+    /// `ggoled_app --lighting-helper`: does the hardware work. Reads targets
+    /// from stdin, writes status lines to stdout, exits when stdin closes.
+    pub fn run_helper() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let msg = if line == "reapply" {
+                    Some(Msg::Reapply)
+                } else {
+                    Target::decode(&line).map(Msg::Set)
+                };
+                if let Some(m) = msg {
+                    if tx.send(m).is_err() {
+                        break;
+                    }
+                }
+            }
+            // stdin closed: the tray is gone (tx drops, worker returns)
+        });
+        log::write("helper started");
+        let mut last_status: Option<String> = None;
+        worker(rx, |text| {
+            if text != last_status {
+                let mut out = std::io::stdout().lock();
+                _ = writeln!(out, "{}", text.clone().unwrap_or_default());
+                _ = out.flush();
+                last_status = text;
+            }
+        });
+        log::write("helper exiting");
     }
 
     /// How often to re-send the Aura colors anyway (cheap; also covers devices
@@ -136,7 +305,7 @@ mod imp {
     /// How often to check that Armoury Crate hasn't re-enabled its service.
     const SERVICE_CHECK: Duration = Duration::from_secs(60);
 
-    fn worker(rx: mpsc::Receiver<Msg>, status: Arc<Mutex<Option<String>>>) {
+    fn worker(rx: mpsc::Receiver<Msg>, mut report: impl FnMut(Option<String>)) {
         com::init();
         let mut target: Option<Target> = None;
         let mut aura: Option<aura::Aura> = None;
@@ -172,7 +341,7 @@ mod imp {
 
             let Some(t) = target.clone() else { continue };
             if !t.config.enabled {
-                *status.lock().unwrap() = None;
+                report(None);
                 continue;
             }
 
@@ -273,7 +442,7 @@ mod imp {
             for note in [&aura_error, &gpu_error, &service_text].into_iter().flatten() {
                 text += &format!(" · {note}");
             }
-            *status.lock().unwrap() = Some(text);
+            report(Some(text));
         }
     }
 
@@ -608,6 +777,24 @@ mod tests {
         assert_eq!(parse_color("#1E6FA8"), Some((0x1E, 0x6F, 0xA8)));
         assert_eq!(parse_color("1E6FA8"), None);
         assert_eq!(format_color((0x1E, 0x6F, 0xA8)), "#1E6FA8");
+    }
+
+    #[test]
+    fn target_roundtrip() {
+        let t = Target {
+            config: LightingConfig {
+                enabled: true,
+                color: "#1E6FA8".into(),
+                manage_lighting_service: true,
+                gpu_hotkeys: false,
+                gpu_on_hotkey: "ctrl + alt + F11".into(),
+                gpu_off_hotkey: "ctrl+alt+shift+F12".into(),
+            },
+            on: false,
+            locked: true,
+        };
+        assert_eq!(Target::decode(&t.encode()), Some(t));
+        assert_eq!(Target::decode("reapply"), None);
     }
 
     #[test]
