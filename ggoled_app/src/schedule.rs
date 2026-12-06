@@ -50,6 +50,9 @@ pub struct Segment {
     /// PC case lights on (configured color) or off; see LightingConfig
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lights: Option<bool>,
+    /// PC case lights while the PC is locked (default: same as `lights`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lights_locked: Option<bool>,
 }
 
 /// A segment's parsed timing.

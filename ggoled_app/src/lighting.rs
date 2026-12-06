@@ -1,5 +1,6 @@
 //! PC case lighting (Windows only): ASUS Aura devices through ASUS's own Aura
-//! SDK, and the GPU through Precision X1 profile hotkeys.
+//! SDK, and the GPU through OpenRGB's SDK server (OpenRGB set up to see only
+//! the GPU, so it never touches the RAM or the motherboard).
 //!
 //! The Aura SDK loads ASUS's device drivers into this process, which only works
 //! while Armoury Crate's "LightingService" isn't running (it holds the devices).
@@ -18,10 +19,8 @@ use crate::config::LightingConfig;
 #[derive(Clone, PartialEq, Debug)]
 pub struct Target {
     pub config: LightingConfig,
-    /// Lights on (the configured color) or off.
+    /// Lights on (the configured colors) or off.
     pub on: bool,
-    /// The session is locked (simulated keypresses can't reach apps then).
-    pub locked: bool,
 }
 
 impl Target {
@@ -32,33 +31,29 @@ impl Target {
         [
             "set",
             b(self.on),
-            b(self.locked),
             b(c.enabled),
             b(c.manage_lighting_service),
-            b(c.gpu_hotkeys),
+            b(c.openrgb),
             &c.color,
-            &c.gpu_on_hotkey,
-            &c.gpu_off_hotkey,
+            &c.gpu_color,
         ]
         .join("\t")
     }
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn decode(line: &str) -> Option<Target> {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 9 || f[0] != "set" {
+        if f.len() != 7 || f[0] != "set" {
             return None;
         }
         let b = |s: &str| s == "1";
         Some(Target {
             on: b(f[1]),
-            locked: b(f[2]),
             config: LightingConfig {
-                enabled: b(f[3]),
-                manage_lighting_service: b(f[4]),
-                gpu_hotkeys: b(f[5]),
-                color: f[6].into(),
-                gpu_on_hotkey: f[7].into(),
-                gpu_off_hotkey: f[8].into(),
+                enabled: b(f[2]),
+                manage_lighting_service: b(f[3]),
+                openrgb: b(f[4]),
+                color: f[5].into(),
+                gpu_color: f[6].into(),
             },
         })
     }
@@ -76,33 +71,6 @@ pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
 
 pub fn format_color((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
-}
-
-/// Key names in a hotkey string like "ctrl+alt+shift+F11". Returns Windows
-/// virtual-key codes, modifiers first.
-pub fn parse_hotkey(s: &str) -> Result<Vec<u16>, String> {
-    let mut keys = vec![];
-    for part in s.split('+').map(|p| p.trim().to_ascii_lowercase()) {
-        let vk = match part.as_str() {
-            "ctrl" | "control" => 0x11,
-            "alt" => 0x12,
-            "shift" => 0x10,
-            "win" => 0x5B,
-            p if p.len() >= 2 && p.starts_with('f') && p[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => {
-                0x70 + p[1..].parse::<u16>().unwrap() - 1
-            }
-            p if p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric()) => {
-                p.to_ascii_uppercase().as_bytes()[0] as u16
-            }
-            "" => return Err(format!("empty key in \"{s}\"")),
-            p => return Err(format!("unknown key \"{p}\" in \"{s}\"")),
-        };
-        keys.push(vk);
-    }
-    if keys.is_empty() {
-        return Err("empty hotkey".into());
-    }
-    Ok(keys)
 }
 
 #[cfg(target_os = "windows")]
@@ -252,7 +220,7 @@ mod imp {
             self.send(&mut c, &target.encode());
         }
 
-        /// Apply everything again, including the GPU hotkey (e.g. after waking).
+        /// Apply everything again with a fresh connection (e.g. after waking).
         pub fn reapply(&self) {
             let mut c = self.inner.lock().unwrap();
             if c.last.as_ref().is_some_and(|t| t.config.enabled) {
@@ -304,15 +272,19 @@ mod imp {
     const REFRESH: Duration = Duration::from_secs(10);
     /// How often to check that Armoury Crate hasn't re-enabled its service.
     const SERVICE_CHECK: Duration = Duration::from_secs(60);
+    /// How often to re-send the OpenRGB (GPU) color anyway
+    const GPU_REFRESH: Duration = Duration::from_secs(60);
 
     fn worker(rx: mpsc::Receiver<Msg>, mut report: impl FnMut(Option<String>)) {
         com::init();
         let mut target: Option<Target> = None;
         let mut aura: Option<aura::Aura> = None;
         let mut aura_error: Option<String> = None;
-        // GPU state we last sent (None = unknown, send again)
-        let mut gpu_sent: Option<bool> = None;
+        let mut gpu = gpu::Gpu::new();
+        // What the OpenRGB devices were last set for (None = send again)
+        let mut gpu_sent: Option<Target> = None;
         let mut gpu_error: Option<String> = None;
+        let mut last_gpu_refresh = Instant::now();
         let mut service_note: Option<(String, Instant)> = None;
         let mut last_service_check: Option<Instant> = None;
         let mut last_refresh = Instant::now();
@@ -326,6 +298,7 @@ mod imp {
                 Ok(Msg::Reapply) => {
                     force = true;
                     gpu_sent = None;
+                    gpu.disconnect();
                     aura = None; // fresh SDK session
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -335,6 +308,7 @@ mod imp {
             if last_tick.elapsed() > Duration::from_secs(20) {
                 force = true;
                 gpu_sent = None;
+                gpu.disconnect();
                 aura = None; // drivers may need reinitializing after sleep
             }
             last_tick = Instant::now();
@@ -418,25 +392,36 @@ mod imp {
                 }
             }
 
-            // GPU (Precision X1 hotkeys). Keypresses don't reach apps while locked,
-            // so a change waits for unlock.
-            if t.config.gpu_hotkeys && gpu_sent != Some(t.on) && !t.locked {
-                let hotkey = if t.on {
-                    &t.config.gpu_on_hotkey
-                } else {
-                    &t.config.gpu_off_hotkey
-                };
-                match parse_hotkey(hotkey).and_then(|keys| input::press(&keys)) {
-                    Ok(()) => {
-                        log::write(&format!("GPU hotkey sent: {hotkey}"));
-                        gpu_sent = Some(t.on);
-                        gpu_error = None;
-                    }
-                    Err(e) => {
-                        log::write(&format!("GPU hotkey failed: {e}"));
-                        gpu_error = Some(e);
+            // OpenRGB devices (the GPU). Works while locked; no keypresses involved.
+            if t.config.openrgb {
+                let refresh = last_gpu_refresh.elapsed() >= GPU_REFRESH;
+                if gpu_sent.as_ref() != Some(&t) || refresh {
+                    last_gpu_refresh = Instant::now();
+                    let rgb = if t.on {
+                        parse_color(&t.config.gpu_color).unwrap_or((0, 0, 0))
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let first = gpu_sent.as_ref().map(|p| p.on) != Some(t.on);
+                    match gpu.set(rgb) {
+                        Ok(names) => {
+                            if first {
+                                log::write(&format!("OpenRGB: {} ({names})", if t.on { "on" } else { "off" }));
+                            }
+                            gpu_sent = Some(t.clone());
+                            gpu_error = None;
+                        }
+                        Err(e) => {
+                            if gpu_error.as_ref() != Some(&e) {
+                                log::write(&e);
+                            }
+                            gpu_error = Some(e);
+                            gpu_sent = None;
+                        }
                     }
                 }
+            } else {
+                gpu_error = None;
             }
 
             if service_note
@@ -446,13 +431,6 @@ mod imp {
                 service_note = None;
             }
             let mut text = format!("Lights: {}", if t.on { "on" } else { "off" });
-            if t.config.gpu_hotkeys && gpu_sent != Some(t.on) {
-                text += if t.locked {
-                    " · GPU waits for unlock"
-                } else {
-                    " · GPU pending"
-                };
-            }
             let service_text = service_note.as_ref().map(|(n, _)| n.clone());
             for note in [&aura_error, &gpu_error, &service_text].into_iter().flatten() {
                 text += &format!(" · {note}");
@@ -732,54 +710,67 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
-    // Simulated hotkey presses (hardware scan codes, like a real keyboard).
-    mod input {
-        use std::{mem::size_of, thread::sleep, time::Duration};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    // OpenRGB SDK client (for the GPU). OpenRGB should be set up with every
+    // detector off except the GPU's, so all its devices get the GPU color.
+    mod gpu {
+        use openrgb2::{Color, OpenRgbClient};
+        use std::time::Duration;
 
-        fn key(vk: u16, down: bool) -> INPUT {
-            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-            let mut flags = KEYEVENTF_SCANCODE;
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: scan,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
+        pub struct Gpu {
+            rt: tokio::runtime::Runtime,
+            client: Option<OpenRgbClient>,
         }
 
-        fn send(i: INPUT) -> Result<(), String> {
-            let n = unsafe { SendInput(1, &i, size_of::<INPUT>() as i32) };
-            sleep(Duration::from_millis(15));
-            if n == 1 {
-                Ok(())
-            } else {
-                Err("GPU hotkey couldn't be sent".into())
-            }
-        }
-
-        /// Press the keys in order, hold briefly, release in reverse.
-        pub fn press(keys: &[u16]) -> Result<(), String> {
-            let mut result = Ok(());
-            for &k in keys {
-                if let Err(e) = send(key(k, true)) {
-                    result = Err(e);
+        impl Gpu {
+            pub fn new() -> Self {
+                Self {
+                    rt: tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("tokio runtime"),
+                    client: None,
                 }
             }
-            sleep(Duration::from_millis(80));
-            for &k in keys.iter().rev() {
-                _ = send(key(k, false)); // always release, even after an error
+
+            pub fn disconnect(&mut self) {
+                self.client = None;
             }
-            result
+
+            /// Set every OpenRGB device to one color. Returns their names.
+            pub fn set(&mut self, (r, g, b): (u8, u8, u8)) -> Result<String, String> {
+                let client = &mut self.client;
+                let result = self.rt.block_on(async {
+                    if client.is_none() {
+                        let mut c = tokio::time::timeout(Duration::from_secs(3), OpenRgbClient::connect())
+                            .await
+                            .map_err(|_| "isn't answering (is its SDK server running?)".to_string())?
+                            .map_err(|e| format!("can't connect (is its SDK server running?): {e}"))?;
+                        _ = c.set_name("ggoled").await;
+                        *client = Some(c);
+                    }
+                    let c = client.as_ref().unwrap();
+                    let work = async {
+                        let group = c.get_all_controllers().await.map_err(|e| e.to_string())?;
+                        if group.is_empty() {
+                            return Err("no devices (enable the GPU's detector)".to_string());
+                        }
+                        group.set_controllable_mode().await.map_err(|e| e.to_string())?;
+                        let mut names = vec![];
+                        for ctl in group.iter() {
+                            ctl.set_all_leds(Color::new(r, g, b)).await.map_err(|e| e.to_string())?;
+                            names.push(ctl.name().to_string());
+                        }
+                        Ok(names.join(", "))
+                    };
+                    tokio::time::timeout(Duration::from_secs(5), work)
+                        .await
+                        .map_err(|_| "timed out".to_string())?
+                });
+                if result.is_err() {
+                    self.client = None; // reconnect next time
+                }
+                result.map_err(|e| format!("OpenRGB: {e}"))
+            }
         }
     }
 }
@@ -800,25 +791,14 @@ mod tests {
         let t = Target {
             config: LightingConfig {
                 enabled: true,
-                color: "#1E6FA8".into(),
+                color: "#1E50B4".into(),
                 manage_lighting_service: true,
-                gpu_hotkeys: false,
-                gpu_on_hotkey: "ctrl + alt + F11".into(),
-                gpu_off_hotkey: "ctrl+alt+shift+F12".into(),
+                openrgb: true,
+                gpu_color: "#0A6E14".into(),
             },
             on: false,
-            locked: true,
         };
         assert_eq!(Target::decode(&t.encode()), Some(t));
         assert_eq!(Target::decode("reapply"), None);
-    }
-
-    #[test]
-    fn hotkeys() {
-        assert_eq!(parse_hotkey("ctrl+alt+shift+F11"), Ok(vec![0x11, 0x12, 0x10, 0x7A]));
-        assert_eq!(parse_hotkey("Ctrl + F1"), Ok(vec![0x11, 0x70]));
-        assert_eq!(parse_hotkey("alt+k"), Ok(vec![0x12, b'K' as u16]));
-        assert!(parse_hotkey("ctrl+F25").is_err());
-        assert!(parse_hotkey("ctrl++F1").is_err());
     }
 }

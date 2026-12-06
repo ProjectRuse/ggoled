@@ -116,29 +116,28 @@ impl Default for ScarlettConfig {
 }
 
 /// PC case lighting (Windows): ASUS Aura devices via ASUS's Aura SDK, the GPU via
-/// Precision X1 profile hotkeys. Schedule entries turn the lights on or off.
+/// OpenRGB's SDK server. Schedule entries turn the lights on or off.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct LightingConfig {
     pub enabled: bool,
-    /// Color when on, "#RRGGBB"
+    /// Color of the Aura devices (fans, board, RAM) when on, "#RRGGBB"
     pub color: String,
     /// Keep Armoury Crate's LightingService disabled (it blocks the Aura SDK).
     pub manage_lighting_service: bool,
-    /// Switch the GPU's lights with Precision X1 profile hotkeys.
-    pub gpu_hotkeys: bool,
-    pub gpu_on_hotkey: String,
-    pub gpu_off_hotkey: String,
+    /// Also set the devices OpenRGB controls (set up for just the GPU).
+    pub openrgb: bool,
+    /// Their color when on, "#RRGGBB"
+    pub gpu_color: String,
 }
 impl Default for LightingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            color: "#1E6FA8".into(),
+            color: "#1E50B4".into(),
             manage_lighting_service: true,
-            gpu_hotkeys: false,
-            gpu_on_hotkey: "ctrl+alt+shift+F11".into(),
-            gpu_off_hotkey: "ctrl+alt+shift+F12".into(),
+            openrgb: false,
+            gpu_color: "#0A6E14".into(),
         }
     }
 }
@@ -197,16 +196,11 @@ impl Config {
     pub fn validate(&self) -> Result<Vec<Timing>, String> {
         let weekend = schedule::parse_weekend(&self.weekend_days)?;
         let timings = schedule::parse(&self.schedule, weekend)?;
-        if crate::lighting::parse_color(&self.lighting.color).is_none() {
-            return Err(format!(
-                "lighting.color: \"{}\" isn't a color like \"#1E6FA8\"",
-                self.lighting.color
-            ));
+        for (name, value) in [("color", &self.lighting.color), ("gpu_color", &self.lighting.gpu_color)] {
+            if crate::lighting::parse_color(value).is_none() {
+                return Err(format!("lighting.{name}: \"{value}\" isn't a color like \"#1E50B4\""));
+            }
         }
-        crate::lighting::parse_hotkey(&self.lighting.gpu_on_hotkey)
-            .map_err(|e| format!("lighting.gpu_on_hotkey: {e}"))?;
-        crate::lighting::parse_hotkey(&self.lighting.gpu_off_hotkey)
-            .map_err(|e| format!("lighting.gpu_off_hotkey: {e}"))?;
         if !self.lock_entry.is_empty() && self.lock_entry_index().is_none() {
             return Err(format!(
                 "lock_entry: there's no schedule entry named \"{}\"",

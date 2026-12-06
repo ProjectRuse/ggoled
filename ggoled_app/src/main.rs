@@ -59,8 +59,6 @@ struct Effective {
     display: DisplayMode,
     brightness: Option<u8>,
     scarlett_led_timeout: Option<u32>,
-    /// PC case lights on (entries that don't say leave them on)
-    lights: bool,
 }
 impl Effective {
     fn new(config: &Config, seg: Option<&Segment>) -> Self {
@@ -72,7 +70,6 @@ impl Effective {
             display: seg.and_then(|s| s.display).unwrap_or(config.display),
             brightness: seg.and_then(|s| s.brightness),
             scarlett_led_timeout: seg.and_then(|s| s.scarlett_led_timeout),
-            lights: seg.and_then(|s| s.lights).unwrap_or(true),
         }
     }
 }
@@ -331,6 +328,7 @@ const SCHEDULE_EXAMPLE: &str = r##"
 #   screensaver: true/false             screensaver_secs: seconds
 #   brightness: 1-10                    scarlett_led_timeout: seconds
 #   lights: true/false (PC case lighting, see the [lighting] section)
+#   lights_locked: true/false (PC lights while locked; default: same as lights)
 #
 # [[schedule]]
 # name = "Night"
@@ -340,6 +338,7 @@ const SCHEDULE_EXAMPLE: &str = r##"
 # brightness = 1
 # scarlett_led_timeout = 5
 # lights = false
+# lights_locked = false
 #
 # [[schedule]]
 # name = "Day"
@@ -674,6 +673,7 @@ fn main() {
     let mut shown_display: Option<DisplayMode> = None;
     let mut settings_child: Option<std::process::Child> = None;
     let mut locked_since: Option<Instant> = None;
+    let mut lights_locked_since: Option<Instant> = None;
     let sysinfo = ggoled_sysinfo::SysInfo::new(config.sysinfo.clone());
     let sysinfo_fonts = ggoled_sysinfo::Fonts::default();
     let mut sysinfo_layer: Option<LayerId> = None;
@@ -1015,15 +1015,31 @@ fn main() {
             if locked && !config.lock_scarlett {
                 eff.scarlett_led_timeout = None; // leave the Scarlett as it is
             }
-            // PC case lighting (keypresses for the GPU can't be sent while locked,
-            // so it needs the real lock state, not the delayed one above)
+            // PC case lighting follows the time-based (or held) entry, not the lock
+            // entry; each entry says what happens while locked (5 s delay, like above)
+            let lights_locked = os.is_locked() == Some(true);
+            if lights_locked {
+                lights_locked_since.get_or_insert_with(Instant::now);
+            } else {
+                lights_locked_since = None;
+            }
+            let lights_seg = match hold {
+                Some((i, _)) => Some(i),
+                None if config.schedule_enabled => schedule::active(&timings, time),
+                None => None,
+            }
+            .and_then(|i| config.schedule.get(i));
+            let lights_on = match lights_seg {
+                Some(seg) if lights_locked_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) => {
+                    seg.lights_locked.or(seg.lights)
+                }
+                Some(seg) => seg.lights,
+                None => None,
+            }
+            .unwrap_or(true);
             lighting.set(lighting::Target {
                 config: config.lighting.clone(),
-                on: eff.lights,
-                locked: match lock_state {
-                    Some(l) if lock_idx.is_some() => l,
-                    _ => os.is_locked().unwrap_or(false),
-                },
+                on: lights_on,
             });
             if last_active != Some(active_idx) {
                 last_active = Some(active_idx);

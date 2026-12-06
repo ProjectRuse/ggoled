@@ -859,6 +859,9 @@ fn schedule_tab(ui: &mut Ui, c: &mut Config) {
                     optional(ui, "PC lights", &mut seg.lights, false, |ui, v| {
                         ui.checkbox(v, "On");
                     });
+                    optional(ui, "PC lights when locked", &mut seg.lights_locked, false, |ui, v| {
+                        ui.checkbox(v, "On");
+                    });
                 });
         });
     }
@@ -1060,27 +1063,14 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config) {
     heading(ui, "PC case lighting");
     hint(
         ui,
-        "Lets schedule entries turn the PC's lights on or off: ASUS Aura devices (motherboard, \
-         ARGB headers, RAM) through ASUS's Aura SDK, and the GPU through Precision X1 profile hotkeys. \
-         Entries that don't set \"PC lights\" leave them on. Windows only; ggoled must run as administrator.",
+        "Lets schedule entries turn the PC's lights on or off (\"PC lights\" and \"PC lights when \
+         locked\" on each entry; unset means on). ASUS Aura devices (motherboard, ARGB headers, RAM) \
+         go through ASUS's Aura SDK; the GPU through OpenRGB. Windows only; ggoled must run as administrator.",
     );
     ui.add_space(4.0);
     ui.checkbox(&mut l.enabled, "Control PC lights");
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Color when on");
-        let mut rgb = crate::lighting::parse_color(&l.color).unwrap_or((0x1E, 0x6F, 0xA8));
-        let mut arr = [rgb.0, rgb.1, rgb.2];
-        if ui.color_edit_button_srgb(&mut arr).changed() {
-            rgb = (arr[0], arr[1], arr[2]);
-            l.color = crate::lighting::format_color(rgb);
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut l.color)
-                .desired_width(80.0)
-                .font(egui::TextStyle::Monospace),
-        );
-    });
+    color_row(ui, "Fans, board and RAM", &mut l.color);
     ui.add_space(4.0);
     ui.checkbox(
         &mut l.manage_lighting_service,
@@ -1089,27 +1079,40 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config) {
     hint(
         ui,
         "While that service runs it holds the Aura devices and ggoled's changes have no effect. \
-         With it disabled, Armoury Crate can't change the lights itself.",
+         Don't use Armoury Crate's \"Dark\" effect or the BIOS Stealth mode: the board then ignores all colors.",
     );
 
-    heading(ui, "GPU (Precision X1)");
-    ui.checkbox(&mut l.gpu_hotkeys, "Switch Precision X1 profiles with hotkeys");
-    egui::Grid::new("gpu_keys")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
-            ui.label("Lights-on profile hotkey");
-            ui.add(egui::TextEdit::singleline(&mut l.gpu_on_hotkey).desired_width(180.0));
-            ui.end_row();
-            ui.label("Lights-off profile hotkey");
-            ui.add(egui::TextEdit::singleline(&mut l.gpu_off_hotkey).desired_width(180.0));
-            ui.end_row();
-        });
+    heading(ui, "GPU (OpenRGB)");
+    ui.checkbox(&mut l.openrgb, "Set the devices OpenRGB controls");
+    color_row(ui, "GPU", &mut l.gpu_color);
     hint(
         ui,
-        "Like ctrl+alt+shift+F11. Set the same hotkeys on the profiles in Precision X1. \
-         Keypresses can't be sent while the PC is locked, so a GPU change then waits until you unlock.",
+        "Needs OpenRGB's service with its SDK server on, and every detector turned off except the GPU's \
+         (so OpenRGB never touches the RAM or the motherboard).",
     );
+}
+
+/// Color picker + R/G/B fields + hex, for a "#RRGGBB" string
+fn color_row(ui: &mut Ui, label: &str, value: &mut String) {
+    let (mut r, mut g, mut b) = crate::lighting::parse_color(value).unwrap_or((0, 0, 0));
+    ui.horizontal(|ui| {
+        ui.add_sized([150.0, 20.0], egui::Label::new(label));
+        let mut arr = [r, g, b];
+        let mut changed = ui.color_edit_button_srgb(&mut arr).changed();
+        (r, g, b) = (arr[0], arr[1], arr[2]);
+        for (name, v) in [("R", &mut r), ("G", &mut g), ("B", &mut b)] {
+            ui.label(name);
+            changed |= ui.add(egui::DragValue::new(v).range(0..=255)).changed();
+        }
+        if changed {
+            *value = crate::lighting::format_color((r, g, b));
+        }
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(72.0)
+                .font(egui::TextStyle::Monospace),
+        );
+    });
 }
 
 /// Split a command line on spaces, keeping "quoted parts" together.
