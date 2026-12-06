@@ -618,7 +618,8 @@ mod imp {
                             .get_obj("Item", &[VARIANT::from(i)])
                             .map_err(|e| format!("Aura light {i}: {e}"))?;
                         light
-                            .put("Color", VARIANT::from(color))
+                            // As a signed int, the way PowerShell/VBScript pass it
+                            .put("Color", VARIANT::from(color as i32))
                             .map_err(|e| format!("Aura set color: {e}"))?;
                     }
                     dev.call("Apply", &[]).map_err(|e| format!("Aura apply: {e}"))?;
