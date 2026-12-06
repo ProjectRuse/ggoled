@@ -301,7 +301,7 @@ mod imp {
 
     /// How often to re-send the Aura colors anyway (cheap; also covers devices
     /// that reset after sleep).
-    const REFRESH: Duration = Duration::from_secs(30);
+    const REFRESH: Duration = Duration::from_secs(10);
     /// How often to check that Armoury Crate hasn't re-enabled its service.
     const SERVICE_CHECK: Duration = Duration::from_secs(60);
 
@@ -386,8 +386,23 @@ mod imp {
                         }
                     }
                 }
+                // On a change, send a short burst: some controllers miss the first
+                // update (especially right after we take control)
+                let repeats = if changed || force { 4 } else { 1 };
+                let mut result = Ok(());
                 if let Some(a) = &mut aura {
-                    match a.set_all(color) {
+                    for i in 0..repeats {
+                        if i > 0 {
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                        result = a.set_all(color);
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if let Some(a) = &mut aura {
+                    match result {
                         Ok(()) => {
                             if a.applied_for.as_ref().map(|p| p.on) != Some(t.on) {
                                 log::write(&format!("Aura: lights {}", if t.on { "on" } else { "off" }));
