@@ -1118,7 +1118,7 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config, preview: &mut bool) {
     );
 
     heading(ui, "GPU (OpenRGB)");
-    ui.checkbox(&mut l.openrgb, "Set the devices OpenRGB controls");
+    ui.checkbox(&mut l.openrgb, "Set the GPU through OpenRGB");
     color_row(ui, "GPU", &mut l.gpu_color);
     hint(
         ui,

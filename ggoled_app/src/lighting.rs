@@ -313,6 +313,9 @@ mod imp {
         let mut last_service_check: Option<Instant> = None;
         let mut last_refresh = Instant::now();
         let mut last_tick = Instant::now();
+        // LightingService warm-up for the RAM done (once per start / re-apply)
+        let mut warmed_up = false;
+        let started = Instant::now();
 
         loop {
             let msg = rx.recv_timeout(Duration::from_secs(2));
@@ -321,6 +324,7 @@ mod imp {
                 Ok(Msg::Set(t)) => target = Some(t),
                 Ok(Msg::Reapply) => {
                     force = true;
+                    warmed_up = false;
                     gpu_sent = None;
                     gpu.disconnect();
                     aura = None; // fresh SDK session
@@ -375,6 +379,18 @@ mod imp {
                     match aura::Aura::open() {
                         Ok(a) => {
                             log::write(&format!("Aura SDK opened: {}", a.describe()));
+                            if !a.has_dram() && t.config.manage_lighting_service && !warmed_up {
+                                // ASUS's RAM driver only finds the sticks after LightingService
+                                // has set them up since power-on: let it, then take over again.
+                                warmed_up = true;
+                                drop(a);
+                                log::write("No RAM found: running LightingService briefly to set it up");
+                                match service::warm_up("LightingService") {
+                                    Ok(()) => log::write("LightingService ran and is disabled again"),
+                                    Err(e) => log::write(&format!("LightingService warm-up: {e}")),
+                                }
+                                continue; // reopen on the next pass
+                            }
                             aura = Some(a);
                             aura_error = None;
                         }
@@ -418,7 +434,14 @@ mod imp {
 
             // OpenRGB devices (the GPU). Works while locked; no keypresses involved.
             if t.config.openrgb {
-                let refresh = last_gpu_refresh.elapsed() >= GPU_REFRESH;
+                // Precision X1 applies its own LED settings when it starts, often after
+                // us: re-send often for the first few minutes
+                let every = if started.elapsed() < Duration::from_secs(300) {
+                    Duration::from_secs(15)
+                } else {
+                    GPU_REFRESH
+                };
+                let refresh = last_gpu_refresh.elapsed() >= every;
                 if gpu_sent.as_ref() != Some(&t) || refresh {
                     last_gpu_refresh = Instant::now();
                     let rgb = if t.on {
@@ -427,7 +450,7 @@ mod imp {
                         (0, 0, 0)
                     };
                     let first = gpu_sent.as_ref().map(|p| p.on) != Some(t.on);
-                    match gpu.set(rgb) {
+                    match gpu.set(rgb, refresh) {
                         Ok(names) => {
                             if first {
                                 log::write(&format!("OpenRGB: {} ({names})", if t.on { "on" } else { "off" }));
@@ -609,6 +632,13 @@ mod imp {
                 })
             }
 
+            /// Any RAM among the devices? (Aura device type 0x0007xxxx)
+            pub fn has_dram(&self) -> bool {
+                self.devices
+                    .iter()
+                    .any(|d| d.get_i32("Type").is_ok_and(|t| (t as u32) & 0xFFFF_0000 == 0x0007_0000))
+            }
+
             /// "name (n LEDs), ..." for the log
             pub fn describe(&self) -> String {
                 let names: Vec<String> = self
@@ -659,6 +689,68 @@ mod imp {
 
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        /// Start the (disabled) service, give it time to set up the devices, then
+        /// stop and disable it again.
+        pub fn warm_up(name: &str) -> Result<(), String> {
+            unsafe {
+                let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+                if scm.is_null() {
+                    return Err("can't open the service manager".into());
+                }
+                let svc = OpenServiceW(
+                    scm,
+                    wide(name).as_ptr(),
+                    SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP,
+                );
+                if svc.is_null() {
+                    CloseServiceHandle(scm);
+                    return Err("not installed".into());
+                }
+                let set_start = |start: u32| {
+                    ChangeServiceConfigW(
+                        svc,
+                        SERVICE_NO_CHANGE,
+                        start,
+                        SERVICE_NO_CHANGE,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    ) != 0
+                };
+                let mut result = Ok(());
+                if !set_start(SERVICE_DEMAND_START) || StartServiceW(svc, 0, std::ptr::null()) == 0 {
+                    result = Err("couldn't start it".to_string());
+                } else {
+                    // Wait until it's running, then let it detect and set up the devices
+                    let mut st: SERVICE_STATUS = std::mem::zeroed();
+                    for _ in 0..200 {
+                        if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+                    for _ in 0..100 {
+                        if QueryServiceStatus(svc, &mut st) == 0 || st.dwCurrentState == SERVICE_STOPPED {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                set_start(SERVICE_DISABLED);
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                // Its drivers take a moment to let go of the hardware
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                result
+            }
         }
 
         pub fn ensure_disabled(name: &str) -> Result<Outcome, String> {
@@ -734,10 +826,10 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
-    // OpenRGB SDK client (for the GPU). OpenRGB should be set up with every
-    // detector off except the GPU's, so all its devices get the GPU color.
+    // OpenRGB SDK client (for the GPU). Only graphics cards are touched, but
+    // OpenRGB should still have every other detector off (RAM safety).
     mod gpu {
-        use openrgb2::{Color, OpenRgbClient};
+        use openrgb2::{Color, DeviceType, OpenRgbClient};
         use std::time::Duration;
 
         pub struct Gpu {
@@ -760,8 +852,10 @@ mod imp {
                 self.client = None;
             }
 
-            /// Set every OpenRGB device to one color. Returns their names.
-            pub fn set(&mut self, (r, g, b): (u8, u8, u8)) -> Result<String, String> {
+            /// Set the GPU(s) to one color. Returns their names. `nudge` first sends
+            /// a barely different color, so a device that skips "unchanged"
+            /// updates really gets rewritten (e.g. after Precision X1 changed it).
+            pub fn set(&mut self, (r, g, b): (u8, u8, u8), nudge: bool) -> Result<String, String> {
                 let client = &mut self.client;
                 let result = self.rt.block_on(async {
                     if client.is_none() {
@@ -775,12 +869,19 @@ mod imp {
                     let c = client.as_ref().unwrap();
                     let work = async {
                         let group = c.get_all_controllers().await.map_err(|e| e.to_string())?;
-                        if group.is_empty() {
-                            return Err("no devices (enable the GPU's detector)".to_string());
+                        // Only ever touch graphics cards, whatever else OpenRGB can see
+                        let gpus: Vec<_> = group.get_by_type(DeviceType::Gpu).collect();
+                        if gpus.is_empty() {
+                            return Err("no GPU found (enable the GPU's detector)".to_string());
                         }
-                        group.set_controllable_mode().await.map_err(|e| e.to_string())?;
                         let mut names = vec![];
-                        for ctl in group.iter() {
+                        for ctl in gpus {
+                            ctl.set_controllable_mode().await.map_err(|e| e.to_string())?;
+                            if nudge {
+                                let n = Color::new(r ^ 1, g, b);
+                                ctl.set_all_leds(n).await.map_err(|e| e.to_string())?;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                             ctl.set_all_leds(Color::new(r, g, b)).await.map_err(|e| e.to_string())?;
                             names.push(ctl.name().to_string());
                         }
