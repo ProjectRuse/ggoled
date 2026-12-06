@@ -1122,8 +1122,9 @@ fn lighting_tab(ui: &mut Ui, c: &mut Config, preview: &mut bool) {
     color_row(ui, "GPU", &mut l.gpu_color);
     hint(
         ui,
-        "Needs OpenRGB's service with its SDK server on, and every detector turned off except the GPU's \
-         (so OpenRGB never touches the RAM or the motherboard).",
+        "Needs OpenRGB with every detector off except the GPU's. ggoled starts OpenRGB's service itself, \
+         after the ASUS devices are connected (and sets it to Manual): started earlier, at boot, it hides \
+         the RAM from ASUS's drivers until a full power cycle.",
     );
 }
 

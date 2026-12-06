@@ -313,8 +313,8 @@ mod imp {
         let mut last_service_check: Option<Instant> = None;
         let mut last_refresh = Instant::now();
         let mut last_tick = Instant::now();
-        // LightingService warm-up for the RAM done (once per start / re-apply)
-        let mut warmed_up = false;
+        // OpenRGB's service started (after Aura found the devices)
+        let mut openrgb_started = false;
         let started = Instant::now();
 
         loop {
@@ -324,7 +324,6 @@ mod imp {
                 Ok(Msg::Set(t)) => target = Some(t),
                 Ok(Msg::Reapply) => {
                     force = true;
-                    warmed_up = false;
                     gpu_sent = None;
                     gpu.disconnect();
                     aura = None; // fresh SDK session
@@ -379,17 +378,11 @@ mod imp {
                     match aura::Aura::open() {
                         Ok(a) => {
                             log::write(&format!("Aura SDK opened: {}", a.describe()));
-                            if !a.has_dram() && t.config.manage_lighting_service && !warmed_up {
-                                // ASUS's RAM driver only finds the sticks after LightingService
-                                // has set them up since power-on: let it, then take over again.
-                                warmed_up = true;
-                                drop(a);
-                                log::write("No RAM found: running LightingService briefly to set it up");
-                                match service::warm_up("LightingService") {
-                                    Ok(()) => log::write("LightingService ran and is disabled again"),
-                                    Err(e) => log::write(&format!("LightingService warm-up: {e}")),
-                                }
-                                continue; // reopen on the next pass
+                            if !a.has_dram() {
+                                log::write(
+                                    "No RAM found. If OpenRGB's service started before ggoled, the RAM \
+                                     stays hidden until the PC is fully powered off and on.",
+                                );
                             }
                             aura = Some(a);
                             aura_error = None;
@@ -432,8 +425,22 @@ mod imp {
                 }
             }
 
-            // OpenRGB devices (the GPU). Works while locked; no keypresses involved.
-            if t.config.openrgb {
+            // OpenRGB (the GPU). Its service must start *after* ASUS's drivers have found
+            // the RAM: at boot it hides the RAM sticks from them until the next power
+            // cycle. So it's set to Manual and started here, once Aura is connected.
+            if t.config.openrgb && !openrgb_started && aura.is_some() {
+                openrgb_started = true;
+                match service::start_openrgb() {
+                    Ok(notes) => {
+                        for n in notes {
+                            log::write(&n);
+                        }
+                    }
+                    Err(e) => log::write(&format!("OpenRGB service: {e}")),
+                }
+            }
+            // Works while locked; no keypresses involved.
+            if t.config.openrgb && openrgb_started {
                 // Precision X1 applies its own LED settings when it starts, often after
                 // us: re-send often for the first few minutes
                 let every = if started.elapsed() < Duration::from_secs(300) {
@@ -691,28 +698,94 @@ mod imp {
             s.encode_utf16().chain(std::iter::once(0)).collect()
         }
 
-        /// Start the (disabled) service, give it time to set up the devices, then
-        /// stop and disable it again.
-        pub fn warm_up(name: &str) -> Result<(), String> {
+        /// Find OpenRGB's service (its name varies by install), switch it to Manual
+        /// start if it's Automatic, and start it if it isn't running. Returns log notes.
+        pub fn start_openrgb() -> Result<Vec<String>, String> {
+            let mut notes = vec![];
             unsafe {
-                let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+                let scm = OpenSCManagerW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+                );
                 if scm.is_null() {
                     return Err("can't open the service manager".into());
                 }
+                // Enumerate all Win32 services, find one named like OpenRGB
+                let mut needed = 0u32;
+                let mut count = 0u32;
+                let mut resume = 0u32;
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    &mut count,
+                    &mut resume,
+                    std::ptr::null(),
+                );
+                let mut buf = vec![0u8; needed as usize + 4096];
+                resume = 0;
+                let ok = EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut needed,
+                    &mut count,
+                    &mut resume,
+                    std::ptr::null(),
+                );
+                if ok == 0 {
+                    CloseServiceHandle(scm);
+                    return Err("can't list services".into());
+                }
+                let list =
+                    std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, count as usize);
+                let read = |p: *const u16| {
+                    let mut n = 0;
+                    while *p.add(n) != 0 {
+                        n += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+                };
+                let found = list.iter().find(|e| {
+                    let name = read(e.lpServiceName).to_lowercase();
+                    let display = read(e.lpDisplayName).to_lowercase();
+                    name.contains("openrgb") || display.contains("openrgb")
+                });
+                let Some(entry) = found else {
+                    CloseServiceHandle(scm);
+                    return Err("not installed (start OpenRGB's SDK server yourself)".into());
+                };
+                let name = read(entry.lpServiceName);
+                let running = entry.ServiceStatusProcess.dwCurrentState != SERVICE_STOPPED;
                 let svc = OpenServiceW(
                     scm,
-                    wide(name).as_ptr(),
-                    SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP,
+                    wide(&name).as_ptr(),
+                    SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START,
                 );
                 if svc.is_null() {
                     CloseServiceHandle(scm);
-                    return Err("not installed".into());
+                    return Err(format!("can't open service {name} (not running as admin?)"));
                 }
-                let set_start = |start: u32| {
-                    ChangeServiceConfigW(
+                // Automatic -> Manual, so it never starts before ASUS's drivers again
+                let mut needed = 0u32;
+                QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed);
+                let mut cbuf = vec![0u8; needed.max(64) as usize];
+                let cfg = cbuf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+                if QueryServiceConfigW(svc, cfg, cbuf.len() as u32, &mut needed) != 0
+                    && (*cfg).dwStartType == SERVICE_AUTO_START
+                {
+                    let ok = ChangeServiceConfigW(
                         svc,
                         SERVICE_NO_CHANGE,
-                        start,
+                        SERVICE_DEMAND_START,
                         SERVICE_NO_CHANGE,
                         std::ptr::null(),
                         std::ptr::null(),
@@ -721,36 +794,28 @@ mod imp {
                         std::ptr::null(),
                         std::ptr::null(),
                         std::ptr::null(),
-                    ) != 0
-                };
-                let mut result = Ok(());
-                if !set_start(SERVICE_DEMAND_START) || StartServiceW(svc, 0, std::ptr::null()) == 0 {
-                    result = Err("couldn't start it".to_string());
-                } else {
-                    // Wait until it's running, then let it detect and set up the devices
-                    let mut st: SERVICE_STATUS = std::mem::zeroed();
-                    for _ in 0..200 {
-                        if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    std::thread::sleep(std::time::Duration::from_secs(15));
-                    ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
-                    for _ in 0..100 {
-                        if QueryServiceStatus(svc, &mut st) == 0 || st.dwCurrentState == SERVICE_STOPPED {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    );
+                    if ok != 0 {
+                        notes.push(format!(
+                            "Set OpenRGB service {name} to Manual (ggoled starts it after the ASUS devices)"
+                        ));
                     }
                 }
-                set_start(SERVICE_DISABLED);
+                if running {
+                    notes.push(format!(
+                        "OpenRGB service {name} was already running (RAM may be hidden until a power cycle)"
+                    ));
+                } else if StartServiceW(svc, 0, std::ptr::null()) != 0 {
+                    notes.push(format!("Started OpenRGB service {name}"));
+                    // Give its SDK server a moment
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                } else {
+                    notes.push(format!("Couldn't start OpenRGB service {name}"));
+                }
                 CloseServiceHandle(svc);
                 CloseServiceHandle(scm);
-                // Its drivers take a moment to let go of the hardware
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                result
             }
+            Ok(notes)
         }
 
         pub fn ensure_disabled(name: &str) -> Result<Outcome, String> {
